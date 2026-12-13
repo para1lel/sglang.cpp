@@ -17,10 +17,12 @@ target("sglang-kvcache-lmcache")
         "src/service.cpp",
         "src/plugin.cpp"
     )
-    add_installfiles("tools/sglang_lmcache_v059.py", {prefixdir = "packages/kvcache-lmcache"})
+    add_installfiles("tools/sglang_lmcache_v059.py", "tools/sglang_lmcache_disk.py",
+                     {prefixdir = "packages/kvcache-lmcache"})
     after_build(function (target)
-        local src = path.join(os.scriptdir(), "tools/sglang_lmcache_v059.py")
-        local dst = path.join(target:targetdir(), "sglang_lmcache_v059.py")
-        os.cp(src, dst)
+        local sources = target:installfiles(target:targetdir())
+        for _, source in ipairs(sources) do
+            os.cp(source, path.join(target:targetdir(), path.filename(source)))
+        end
     end)
 target_end()

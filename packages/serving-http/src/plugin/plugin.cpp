@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -43,7 +44,7 @@ struct PluginInstance {
     Telemetry telemetry;
     ServiceControl svc{telemetry};
     std::unique_ptr<ServingApp> app;
-    std::unique_ptr<HttpTransport> transport;
+    std::optional<HttpTransport> transport;
     std::chrono::milliseconds drain_timeout{30000};
 };
 
@@ -185,10 +186,11 @@ int start_cb(const SglangHostV2* host, const SglangPluginArgsV1* args, void** in
             inst->app =
                 std::make_unique<ServingApp>(std::move(app_opts), model_cap, engine_cap, t0);
         }
-        inst->transport = std::make_unique<HttpTransport>(opts.port, max_body, host, inst->svc,
-                                                          inst->telemetry, inst->app.get());
-        inst->transport->start();
-        std::cerr << "Listening on http://127.0.0.1:" << opts.port << '\n';
+        const int dp_size = inst->app ? inst->app->dp_size() : 1;
+        inst->transport.emplace(opts.port, max_body, host, inst->svc, inst->telemetry,
+                                inst->app.get(), dp_size);
+        for (int rank = 0; rank < dp_size; ++rank)
+            std::cerr << "Listening on http://127.0.0.1:" << opts.port + rank << '\n';
         *instance = inst.release();
         return 0;
     } catch (const std::exception& e) {
@@ -236,13 +238,8 @@ int stop_cb(void* instance, SglangErrorV1* error) noexcept {
     try {
         if (instance == nullptr)
             return 0;
-        auto* inst = static_cast<PluginInstance*>(instance);
+        const std::unique_ptr<PluginInstance> inst(static_cast<PluginInstance*>(instance));
         inst->svc.begin_shutdown();
-        if (inst->transport)
-            inst->transport->stop();
-        if (inst->app)
-            inst->app->stop();
-        delete inst;
         return 0;
     } catch (const std::exception& e) {
         return set_error(error, e.what());
@@ -284,7 +281,7 @@ constexpr SglangCapabilitySpecV1 kProvides[] = {
 
 constexpr char kUsage[] =
     "serving-http options:\n"
-    "  --port N                    Loopback HTTP listen port (1-65535, default 17384)\n"
+    "  --port N                    Loopback HTTP base port (N + DP rank, default 17384)\n"
     "  --max-body-bytes N          Max HTTP request body bytes (alias --http-max-body-bytes)\n"
     "  --drain-timeout-s N         Graceful quiesce drain timeout in seconds (0-3600, default 30)\n"
     "  --enable-response-store     Enable stateful /v1/responses storage\n";

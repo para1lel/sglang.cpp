@@ -308,7 +308,6 @@ TextRequest text_options(const JObj& o, const Tok& tok, bool chat) {
     r.choices = n;
     r.stream = rbool(o, "stream");
     r.return_token_ids = rbool(o, "return_token_ids");
-    r.data_parallel_rank = parse_data_parallel_rank(o);
     opt = chat ? tok.chat_sampling_defaults() : Dopt{};
     if (!chat)
         opt.temperature = 1.0;
@@ -412,6 +411,29 @@ Vec<int> comp_prompt(const Val& in, bool text, int mn, const Tokenizer& m) {
     Vec<int> ids;
     enc_prompt(ids, mn, p, m, {}, {});
     return ids;
+}
+
+constexpr Sz kMaxL = decoder_batch_max_lanes;
+
+Sz parse_n(const Val* q) {
+    const auto* uo = as_obj(q);
+    const auto* v = uo != nullptr ? get(*uo, "n") : nullptr;
+    if (v == nullptr || v->is_null())
+        return 1;
+    const auto n = need_u64(*v, "Expected an integer sampling_params.n in [1, 32]");
+    req(n > 0 && n <= kMaxL, "Expected an integer sampling_params.n in [1, 32]");
+    return static_cast<Sz>(n);
+}
+
+const Arr* generate_parameter_list(const Val* v, Sz n, bool str) {
+    const auto* ls = as_arr(v);
+    const auto ok = [&](const Val& it) {
+        return str ? it.string().has_value() : it.object() != nullptr;
+    };
+    chk(ls == nullptr || (ls->size() == n && std::ranges::all_of(*ls, ok)), kBad,
+        str ? "Expected one cache_salt string per batch item"
+            : "Expected one sampling_params object per batch item");
+    return ls;
 }
 
 BatchPrompt gen_opts(const Val* params, const Tokenizer& m) {
@@ -526,8 +548,7 @@ JObj collect_chat_opts(const Obj& norm, const Tok& tok, bool has_media) {
         } else if (v.is_null() && ((has_w(kTextOpts, k) &&
                                     !has_w("model stream ignore_eos return_token_ids", k)) ||
                                    k == "top_logprobs")) {
-        } else if (has_w(kTextOpts, k) || has_w("top_logprobs n", k) ||
-                   (k == "data_parallel_rank" && is_dsv41(tok.get()))) {
+        } else if (has_w(kTextOpts, k) || has_w("top_logprobs n", k)) {
             opts.emplace(k, v);
         } else if (has_media && k == "add_special_tokens") {
             req(v.boolean() == false, "Decoded media chat requires add_special_tokens=false");
@@ -535,6 +556,7 @@ JObj collect_chat_opts(const Obj& norm, const Tok& tok, bool has_media) {
             req(has_w("messages tools tool_choice add_generation_prompt separate_reasoning "
                       "stream_reasoning parallel_tool_calls",
                       k) ||
+                    (k == "data_parallel_rank" && is_dsv41(tok.get())) ||
                     tok.chat_template().is_option(k),
                 "Unsupported chat completion option: " + k);
         }
@@ -766,7 +788,6 @@ TextCompletionRequest parse_text_request(const JObj& o, const Tok& tok) {
     for (auto& it : comp.batch) {
         it.options = opt;
         it.model_constraint = r.model_constraint;
-        it.data_parallel_rank = r.data_parallel_rank;
     }
     return comp;
 }
@@ -777,8 +798,6 @@ Vec<BatchPrompt> parse_generate_prompts(const GenerateInput& in, const Tok& tok,
     const auto& p = *get(in.fields, in.text ? "text" : "input_ids");
     const auto* params = get(in.fields, "sampling_params");
     const auto* salt = get(in.fields, "cache_salt");
-    const auto* sess = as_obj(get(in.fields, "session_params"));
-    const auto sid = is_dsv41(m) && sess != nullptr ? json::get_string(*sess, "id") : kNo;
     const auto* list = in.batch ? p.array() : nullptr;
     const auto* plist = as_arr(params);
     const auto* slist = in.indexed() ? generate_parameter_list(salt, in.count, true) : nullptr;
@@ -793,9 +812,6 @@ Vec<BatchPrompt> parse_generate_prompts(const GenerateInput& in, const Tok& tok,
         const auto* ip = plist != nullptr ? &(*plist)[i] : nullptr;
         auto it = ip != nullptr ? gen_opts(ip, m) : bcast;
         auto& opt = it.options;
-        it.data_parallel_rank = in.data_parallel_rank;
-        if (sid)
-            it.session_id = *sid;
         if (const auto* isalt = slist != nullptr ? &(*slist)[i] : salt; has(isalt))
             set_salt(*isalt, opt);
         req(opt.max_new_tokens <= rem / n,
@@ -876,35 +892,64 @@ TextRequest parse_chat_request(const Obj& chat, const Tok& tok, bool media_enabl
     return tr;
 }
 
-TextRequest parse_chat_request(Sv body, const Tok& tok, bool media_enabled) {
-    const auto p = pjson(body, "Invalid JSON request body");
-    return parse_chat_request(
-        req_p(p.ordered_object(), "Expected a JSON object for a chat request"), tok, media_enabled);
+TextRequest parse_chat_request(const Socket& c, Sv body, const Tok& tok, bool anthropic) {
+    const auto p = anthropic ? json::parse(body, python_request_json)
+                             : pjson(body, "Invalid JSON request body");
+    const auto* chat = p.ordered_object();
+    if (chat != nullptr)
+        c.check_dp_rank(get(*chat, "data_parallel_rank"));
+    const bool med = tok.get().profile().has_image_understanding();
+    if (anthropic)
+        return parse_chat_request(anthropic_messages_chat(p, tok.chat_parsers()), tok, med, true);
+    return parse_chat_request(req_p(chat, "Expected a JSON object for a chat request"), tok, med);
 }
 
 bool GenerateInput::indexed() const {
     return batch || samples > 1;
 }
 
-int parse_data_parallel_rank(const JObj& o) {
-    const auto* v = json::get(o, "data_parallel_rank");
-    if (!has(v))
-        return -1;
-    const auto r = v->unsigned_integer();
-    if (!r || *r > static_cast<unsigned>(std::numeric_limits<int>::max()))
-        fail(kBad, "data_parallel_rank must be a nonnegative integer");
-    return static_cast<int>(*r);
+GenerateInput parse_generate_input(const Socket& c, Sv body, const Tokenizer& m) {
+    auto p = pjson(body, "Invalid JSON request body", native_generate_json);
+    auto* op = p.object();
+    if (op == nullptr)
+        bad("Expected a JSON object for /generate");
+    auto& o = *op;
+    constexpr Sv ok = "text input_ids sampling_params stream cache_salt rid session_params "
+                      "return_logprob logprob_start_len top_logprobs_num return_text_in_logprobs";
+    for (const auto& [k, v] : o)
+        req(has_w(ok, k) || (k == "data_parallel_rank" && (v.is_null() || is_dsv41(m))) ||
+                (k == "return_routed_experts" && (v.is_null() || v.boolean() == false)) ||
+                ((k == "lora_path" || k == "token_ids_logprob") && v.is_null()),
+            "Unsupported /generate field: " + k);
+    c.check_dp_rank(get(o, "data_parallel_rank"));
+    GenerateInput in;
+    if (const auto* st = get(o, "stream"); has(st)) {
+        const auto b = st->boolean();
+        chk(b.has_value(), "Expected boolean stream");
+        in.stream = b.value_or(false);
+    }
+    const auto [tx, ids] = std::pair{get(o, "text"), get(o, "input_ids")};
+    in.text = has(tx);
+    chk(in.text != has(ids), kBad, "Provide exactly one of text or input_ids");
+    const auto* ls = as_arr(in.text ? tx : ids);
+    in.batch = ls != nullptr && (in.text || (!ls->empty() && ls->front().array() != nullptr));
+    if (in.batch) {
+        chk(!ls->empty() && ls->size() <= kMaxL, kBad, "Expected 1 to 32 /generate batch items");
+        in.count = ls->size();
+    }
+    in.fields = std::move(o);
+    const auto* sp = get(in.fields, "sampling_params");
+    const auto* pl = generate_parameter_list(sp, in.count, false);
+    in.samples = parse_n(pl != nullptr ? &pl->front() : sp);
+    req(pl == nullptr ||
+            std::ranges::all_of(*pl, [&](const auto& it) { return parse_n(&it) == in.samples; }),
+        "sampling_params.n must be the same for all batch items");
+    req(in.samples <= kMaxL / in.count, "Expanded /generate batch must have at most 32 items");
+    if (in.samples > 1)
+        for (const auto* k : arr("return_logprob", "logprob_start_len", "top_logprobs_num"))
+            chk(as_arr(get(in.fields, k)) == nullptr,
+                Str(k) + " must be a scalar when sampling_params.n > 1");
+    chk(pl == nullptr || in.indexed(), kBad, "Expected one sampling_params object");
+    return in;
 }
-
-const Arr* generate_parameter_list(const Val* v, Sz n, bool str) {
-    const auto* ls = as_arr(v);
-    const auto ok = [&](const Val& it) {
-        return str ? it.string().has_value() : it.object() != nullptr;
-    };
-    chk(ls == nullptr || (ls->size() == n && std::ranges::all_of(*ls, ok)), kBad,
-        str ? "Expected one cache_salt string per batch item"
-            : "Expected one sampling_params object per batch item");
-    return ls;
-}
-
 }

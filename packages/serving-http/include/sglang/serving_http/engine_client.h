@@ -24,10 +24,6 @@ struct BatchPrompt {
     std::size_t expanded_tokens = 0;
     ModelConstraint model_constraint;
     ModelMedia model_media;
-    TextStopFactory native_text_stop;
-    int data_parallel_rank = -1;
-    std::string session_id;
-    std::size_t prompt_tokens() const;
 };
 
 struct BatchCallbacks {
@@ -52,20 +48,20 @@ class EngineClient {
     const SchedulerConfig& config() const noexcept;
     bool uses_mtp() const noexcept;
     BatchRuntimeState runtime_state() const;
+    DepPrefillRows dep_prefill_rows() const;
     BatchMetrics metrics() const;
     bool reset_prefix_cache();
     bool start_profile(std::string_view name, std::size_t iterations);
     std::optional<BatchProfile> stop_profile();
-    bool wait_for_generation(Clock::time_point deadline, const std::function<bool()>& cancelled);
+    bool wait_for_generation(Clock::time_point deadline, const std::function<bool()>& cancelled,
+                             int dp_rank);
     DecoderResult generate(int slot, const std::vector<int>& prompt, const DecoderOptions& options,
-                           const DecoderCallbacks& callbacks, ModelMedia media = nullptr,
-                           std::size_t expanded_tokens = 0, BatchRequestId* request_id = nullptr,
-                           ModelConstraint constraint = nullptr,
-                           const TextStopFactory& text_stop = TextStopFactory(),
-                           int data_parallel_rank = -1, std::string_view session_id = "");
+                           const DecoderCallbacks& callbacks, int dp_rank,
+                           ModelConstraint constraint = nullptr, ModelMedia media = nullptr,
+                           std::size_t expanded_tokens = 0);
     std::optional<std::vector<DecoderResult>>
     generate_batch(int slot, const std::vector<BatchPrompt>& prompts,
-                   const BatchCallbacks& callbacks);
+                   const BatchCallbacks& callbacks, int dp_rank);
 
   private:
     std::string query_json(const char* topic) const;

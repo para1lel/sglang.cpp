@@ -4,7 +4,6 @@
 #include <charconv>
 #include <climits>
 #include <cstddef>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -85,7 +84,8 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
 }
 EngineService::EngineService() = default;
 EngineService::~EngineService() = default;
-EngineService::Ticket EngineService::submit(std::vector<EnginePrompt>& prompts) {
+EngineService::Ticket EngineService::submit(int dp_rank, std::vector<EnginePrompt>& prompts) {
+    (void)dp_rank;
     (void)prompts;
     return {};
 }
@@ -147,16 +147,15 @@ void EngineService::open() {
     rethrow_failure();
     accepting_ = true;
 }
-bool EngineService::run(int slot, std::span<const EnginePrompt> prompts,
+bool EngineService::run(int slot, std::vector<EnginePrompt>& prompts, int dp_rank,
                         const EngineCallbacks& ecb) {
     const auto lane_cap = static_cast<Sz>(dep_ ? kMaxDepLanes : kMaxBatchLanes);
     chk(!prompts.empty() && prompts.size() <= lane_cap && (ecb.indexed || prompts.size() == 1),
         "Invalid generation scheduler submission");
-    std::vector<EnginePrompt> reqs(prompts.begin(), prompts.end());
-    for (const auto& p : reqs) {
+    for (const auto& p : prompts) {
         chk(!p.prompt.empty(), "Expected model options and prompt tokens");
         chk(!dep_ || p.options.prefix_cache_salt.size() <= kMaxSaltBytes,
-            "Invalid DEP route strings");
+            "Invalid DEP prefix cache salt");
     }
     chk(slot >= 0 && slot < cfg_.max_active, "Invalid generation scheduler slot");
     {
@@ -181,10 +180,10 @@ bool EngineService::run(int slot, std::span<const EnginePrompt> prompts,
         Guard(Guard&&) = delete;
         Guard& operator=(Guard&&) = delete;
     } const guard(this, slot);
-    const auto ticket = submit(reqs);
+    const auto ticket = submit(dp_rank, prompts);
     bool ok = false;
     try {
-        ok = run_engine(slot, reqs, ticket, ecb);
+        ok = run_engine(slot, prompts, ticket, ecb);
     } catch (...) {
         if (ticket)
             cancel_ticket(ticket), drain_ticket(ticket);

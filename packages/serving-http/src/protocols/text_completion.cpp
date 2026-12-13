@@ -131,19 +131,30 @@ Str chat_scores(const Tokenizer& tok, const ScoreRow* rows, Sz n) {
 }
 
 struct AnthropicOut {
+    struct Cursor {
+        bool started = false;
+        Sz idx = 0;
+        Opt<K> blk;
+    };
     const Socket* c = nullptr;
     EventStream* st = nullptr;
     bool sm = false;
-    bool started = false;
     Sz pt = 0;
-    Sz idx = 0;
     Sz cached = 0;
     Sv model;
     Str id = random_request_id("msg_");
     Str thinking;
     Str text;
     Vec<Str> tools;
-    Opt<K> blk;
+    Cursor current;
+    Opt<Cursor> saved;
+
+    void wave(int op) {
+        if (op > 0)
+            saved = current;
+        else if (op == 0)
+            saved.reset();
+    }
 
     Str usage(Sz out) const {
         const auto rd = std::min(cached, pt);
@@ -151,30 +162,46 @@ struct AnthropicOut {
                   J(rd != 0U, rd));
     }
 
-    bool start(bool fl = false) {
-        if (!sm || started)
-            return true;
+    Str message_start(bool failed) const {
         const auto m =
             jk("id", id, "type", "message", "role", "assistant", "content", R("[]"), "model", model,
-               "usage", R(fl ? Str(R"({"input_tokens":0,"output_tokens":0})") : usage(0)));
-        return started = st->start() &&
-                         st->write(jk("message", R(m), "type", "message_start"), "message_start");
+               "usage", R(failed ? Str(R"({"input_tokens":0,"output_tokens":0})") : usage(0)));
+        return jk("message", R(m), "type", "message_start");
+    }
+
+    bool start() {
+        if (!current.started)
+            current.started = st->write(message_start(false), "message_start");
+        return current.started;
+    }
+
+    static Str block_stop(const Cursor& cursor) {
+        return jk("index", cursor.idx, "type", "content_block_stop");
     }
 
     bool close_blk() {
-        return !blk || (blk.reset(), st->write(jk("index", idx++, "type", "content_block_stop"),
-                                               "content_block_stop"));
+        if (!current.blk)
+            return true;
+        if (!st->write(block_stop(current), "content_block_stop"))
+            return false;
+        current.blk.reset();
+        ++current.idx;
+        return true;
     }
 
     bool open_blk(K k, Sv b) {
-        return blk == k ||
-               (close_blk() && ((blk = k), st->write(jk("index", idx, "content_block", R(b), "type",
-                                                        "content_block_start"),
-                                                     "content_block_start")));
+        if (current.blk == k)
+            return true;
+        if (!close_blk() || !st->write(jk("index", current.idx, "content_block", R(b), "type",
+                                          "content_block_start"),
+                                       "content_block_start"))
+            return false;
+        current.blk = k;
+        return true;
     }
 
     bool delta(Sv d) const {
-        return st->write(jk("index", idx, "delta", R(d), "type", "content_block_delta"),
+        return st->write(jk("index", current.idx, "delta", R(d), "type", "content_block_delta"),
                          "content_block_delta");
     }
 
@@ -184,7 +211,7 @@ struct AnthropicOut {
     }
 
     bool accept(const ChatOutputEvent& d) {
-        if (sm && !d.text.empty() && !start())
+        if (sm && (!d.text.empty() || d.kind == K::tool_call) && !start())
             return false;
         if (d.kind == K::tool_call) {
             const auto cid = "call_" + id.substr(4) + '_' + tos(d.index);
@@ -234,9 +261,17 @@ struct AnthropicOut {
                  "model", model, "stop_reason", stop, "usage", R(usage(out))));
     }
 
-    void fail(const char* type, Sv msg) {
-        st->conn_->record_response(200, true);
-        end_msg(start(true) && close_blk() && st->write(ant_err(type, msg), "error"));
+    void fail(const char* type, Sv msg) const {
+        const auto body = ant_err(type, msg);
+        const EventStream::Event error{body, "error"};
+        constexpr EventStream::Event stop{R"({"type":"message_stop"})", "message_stop"};
+        const auto& committed = saved ? *saved : current;
+        if (!committed.started)
+            st->end_error({{message_start(true), "message_start"}, error, stop});
+        else if (committed.blk)
+            st->end_error({{block_stop(committed), "content_block_stop"}, error, stop});
+        else
+            st->end_error({error, stop});
     }
 };
 
@@ -294,7 +329,7 @@ struct TextResponse {
           ec(e == nullptr && r.echo ? &*r.echo : e),
           pf(r.anthropic || r.responses != nullptr ? Str{} : resp_prefix(r, tk->model_name(), cr)) {
         if (r.anthropic)
-            an.emplace(&cn, &s, r.stream, false, p.size(), 0, 0, tk->model_name());
+            an.emplace(&cn, &s, r.stream, p.size(), 0, tk->model_name());
         if (r.responses != nullptr)
             re = make_responses_output(cn, s, *r.responses, r);
         if (r.chat_output.enabled())
@@ -629,7 +664,6 @@ void prep_batch(TextCompletionRequest& comp, Sz lim, bool single) {
         auto& p = comp.batch.emplace_back();
         p.prompt = r.prompt;
         p.options = r.options;
-        p.data_parallel_rank = r.data_parallel_rank;
         if (!single) {
             p.model_constraint = r.model_constraint;
             if (auto& s = p.options.seed; p.options.samples() && s && i != 0U)
@@ -665,8 +699,6 @@ bool handle_batch_out(TextResponse& rp, Sz& cnt, Str& fin_slot, const Dres& res,
 void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok, Bsvc& svc,
                      int slot) {
     const auto& r = comp.request;
-    req(r.data_parallel_rank < svc.config().dp_size,
-        "data_parallel_rank must identify a configured rank");
     const bool single = comp.batch.empty() && r.choices == 1U;
     if (single && (r.chat || r.options.generated_top_logprobs < 0)) {
         complete_text(c, r, tok, svc, slot);
@@ -704,7 +736,8 @@ void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok
         wave_batch(st, r.stream),
     };
     try {
-        if (const auto res = svc.generate_batch(slot, comp.batch, cb); res && !disconnected(c)) {
+        if (const auto res = svc.generate_batch(slot, comp.batch, cb, c.dp_rank());
+            res && !disconnected(c)) {
             if (single) {
                 resps.front().finish(res->front(), cnts.front());
             } else if (r.stream) {
@@ -724,7 +757,7 @@ void handle_text_err(const Socket& c, EventStream& st, TextResponse& rp, bool bg
                      const std::exception& err) {
     const bool inv = dynamic_cast<const Inv*>(&err) != nullptr;
     if (rp.re != nullptr) {
-        if (!bg && !st.last_ && inv) {
+        if (!bg && !st.started() && inv) {
             responses_error(c, 400, err.what());
         } else {
             std::cerr << "Responses generation failed: " << err.what() << '\n';
@@ -743,12 +776,7 @@ void complete_chat_req(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv 
     svc.rethrow_failure();
     if (disconnected(c))
         return;
-    const bool med = tok.get().profile().has_image_understanding();
-    auto r =
-        ant ? parse_chat_request(anthropic_messages_chat(json::parse(body, python_request_json),
-                                                         tok.chat_parsers()),
-                                 tok, med, true)
-            : parse_chat_request(body, tok, med);
+    auto r = parse_chat_request(c, body, tok, ant);
     r.anthropic = ant;
     if (ant)
         r.chat_output.complete_truncated_calls = false;
@@ -770,14 +798,12 @@ void append_score(Str& out, float v) {
 }
 
 void completion_failure(EventStream& st, const std::exception& err, bool nat) {
-    if (!st.last_)
+    if (!st.started())
         throw;
-    st.conn_->record_response(200, true);
     std::cerr << (nat ? "/generate" : "Completion") << " failed: " << err.what() << '\n';
     constexpr auto* nb = R"({"error":{"message":"Native decoder failed",)"
                          R"("type":"server_error","code":500,"retryable":false}})";
-    if (st.write(nat ? nb : R"({"error":{"message":"Native decoder failed"}})"))
-        st.end();
+    st.end_error({{nat ? nb : R"({"error":{"message":"Native decoder failed"}})"}});
 }
 
 void check_generated_scores(const Dres& res) {
@@ -827,8 +853,6 @@ const char* completion_reason(const Dopt& opt, const Dres& res, bool matched_sto
 void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& svc, int slot) {
     if (disconnected(c))
         return;
-    req(r.data_parallel_rank < svc.config().dp_size,
-        "data_parallel_rank must identify a configured rank");
     EventStream st(c);
     TextResponse rp(c, st, tok, r, r.prompt);
     const bool bg = rp.re != nullptr && ro_ctl(*rp.re, 0);
@@ -839,7 +863,16 @@ void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& 
     cb.is_cancelled = [&] { return rp.cancelled(); };
     cb.on_admitted = [&] { return rp.start(); };
     cb.on_stream_poll = [&] { return bg ? !rp.cancelled() : st.poll(); };
-    cb.on_wave_batch = wave_batch(st, r.stream && !bg);
+    if (r.stream && !bg)
+        cb.on_wave_batch = [&](int op) {
+            if (!st.wave(op))
+                return false;
+            if (rp.an)
+                rp.an->wave(op);
+            if (rp.re)
+                ro_wave(*rp.re, op);
+            return true;
+        };
     cb.buffer_decode_output = r.stream && !r.anthropic && rp.re == nullptr && !r.media &&
                               r.stop_text.empty() && svc.uses_mtp();
     if (r.options.generated_top_logprobs >= 0)
@@ -858,10 +891,10 @@ void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& 
             opt->text_stop = rp.text_stop();
         }
         const auto& eff = opt ? *opt : r.options;
-        const auto res = r.media ? vision_generate(tok.get(), svc, slot, *r.media, r.prompt, eff,
-                                                   cb, r.model_constraint, r.data_parallel_rank)
-                                 : svc.generate(slot, r.prompt, eff, cb, {}, 0, nullptr,
-                                                r.model_constraint, {}, r.data_parallel_rank);
+        const auto res =
+            r.media ? vision_generate(tok.get(), svc, slot, *r.media, r.prompt, eff, cb,
+                                      r.model_constraint, c.dp_rank())
+                    : svc.generate(slot, r.prompt, eff, cb, c.dp_rank(), r.model_constraint);
         if (res.finish_reason != DecoderFinishReason::cancelled && !rp.cancelled())
             rp.finish(res, res.output_token_ids.size());
     } catch (const std::exception& err) {
@@ -898,6 +931,7 @@ void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
         bad("Invalid JSON request body");
     }
     if (const auto* t = native_text_body(parsed, tok.get().model_name()); t != nullptr) {
+        c.check_dp_rank(get(*t, "data_parallel_rank"));
         complete_openai(c, parse_text_request(*t, tok), tok, svc, slot);
         return;
     }
@@ -915,7 +949,7 @@ void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
                st.write(bench_ev(id, std::exchange(first, false) ? &r.prompt : nullptr, nullptr));
     };
     try {
-        const auto res = svc.generate(slot, r.prompt, r.options, cb);
+        const auto res = svc.generate(slot, r.prompt, r.options, cb, c.dp_rank());
         if (res.finish_reason == DecoderFinishReason::cancelled)
             return;
         const Sz n = res.output_token_ids.size();

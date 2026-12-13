@@ -1,7 +1,10 @@
 #include "sglang/model_deepseek_v41/detail/ops_client.h"
+#include "sglang/model_deepseek_v41/detail/target_cleanup.h"
 #include "sglang/model_deepseek_v41/detail/target_state.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 namespace sglang::deepseek_v41 {
@@ -37,6 +40,11 @@ std::shared_ptr<void> alloc_pinned(sz bytes) {
 template <class... B> sz total_bytes(const B&... b) noexcept {
     return (b.size() + ...);
 }
+void log_cleanup_error(const char* context, const std::exception& e) noexcept {
+    static_cast<void>(std::fputs(context, stderr));
+    static_cast<void>(std::fputs(e.what(), stderr));
+    static_cast<void>(std::fputc('\n', stderr));
+}
 }
 bool target_can_fuse_ffn_post(TargetFfnFuseCtx c) noexcept {
     const i32 nxt = c.layer + 1;
@@ -70,30 +78,11 @@ TargetRankState::TargetRankState(const RankWeights& w, int rank_id, TargetModelC
         draft = std::make_unique<DraftModel>(
             w, DraftPlacement{rank, dev, cfg.lanes, tp_size, &api, gpu_ctx, group}, stream.get(),
             ffn);
-    if (tp_size > 1) {
-        const DeviceGuard g(dev);
-        ck(cudaEventCreateWithFlags(&ev_sync, cudaEventDisableTiming));
-        ck(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
-        ck(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
-        ck(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
-        ck(cudaEventCreateWithFlags(&ev_vocab, cudaEventDisableTiming));
-        ck(cudaEventCreateWithFlags(&ev_vocab_done, cudaEventDisableTiming));
-    }
+    if (tp_size > 1)
+        events = detail::create_target_events(
+            dev, {&ev_sync, &ev_fork, &ev_join, &ev_done, &ev_vocab, &ev_vocab_done});
 }
-TargetRankState::~TargetRankState() {
-    const auto kill = [](cudaEvent_t& e) {
-        if (e != nullptr)
-            static_cast<void>(cudaEventDestroy(e)), e = nullptr;
-    };
-    if (ev_sync != nullptr) {
-        int prev = -1;
-        const bool sw = cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(dev) == cudaSuccess;
-        kill(ev_sync), kill(ev_fork), kill(ev_join), kill(ev_done), kill(ev_vocab),
-            kill(ev_vocab_done);
-        if (sw)
-            static_cast<void>(cudaSetDevice(prev));
-    }
-}
+TargetRankState::~TargetRankState() = default;
 void TargetRankState::reserve_scores(sz cap) {
     s_idx.reserve(dev, cap * 4), s_res.reserve(dev, cap * kRow * hc_streams),
         s_hid.reserve(dev, cap * kRow), s_mix.reserve(dev, cap * hc_coefficients * 4);
@@ -125,6 +114,27 @@ void TargetRankState::select_work(bool dec) noexcept {
 }
 sz TargetRankState::graph_size() const noexcept {
     return attn.graph_generation() + (gwork ? work : alt).bytes() + ffn.device_bytes();
+}
+void TargetRankState::prefetch_engram(i32 n) const {
+    if (engram->host_offload())
+        engram->prefetch_rank(engram_layers.front(), work.hist_ptr(), n, stream.get(), rank);
+}
+void TargetRankState::apply_engram(i32 layer, const uint16_t* image_mask, i32 n) const {
+    const EngramRankBatch b{work.hist_ptr(), work.res.data(), n, stream.get(), image_mask};
+    if (!engram->host_offload()) {
+        engram->apply_rank_p2p(layer, b, rank);
+        return;
+    }
+    engram->apply_prefetched_rank(layer, b, rank);
+    if (layer == engram_layers.front())
+        engram->prefetch_rank(engram_layers.back(), b.ids_history, n, b.stream, rank);
+}
+void TargetRankState::join_engram() const noexcept {
+    try {
+        engram->join_rank(stream.get(), rank);
+    } catch (const std::exception& e) {
+        log_cleanup_error("DeepSeek-V4.1-Flash Engram join failed: ", e);
+    }
 }
 void TargetRankState::embed_tokens(i32 n, std::span<const ImageSlice> imgs) {
     auto* const s = stream.get();
@@ -163,6 +173,8 @@ void TargetRankState::embed_tokens(i32 n, std::span<const ImageSlice> imgs) {
 void TargetRankState::prepare_tokens(const TargetRankBatch& b, i32 pad, bool skip_embed) {
     const DeviceGuard g(dev);
     auto* const s = stream.get();
+    if (b.history.size() != b.tokens.size())
+        throw std::invalid_argument("DeepSeek V4.1 token and Engram history lengths differ");
     rows = as<int>(b.tokens.size()), has_img = !b.images.empty();
     if (rows == 0)
         return;
@@ -181,8 +193,10 @@ void TargetRankState::prepare_tokens(const TargetRankBatch& b, i32 pad, bool ski
                     as<sz>(n - rows) * engram_lookbacks * 4);
     copy_h2d(work.tok_hist.data(), total, h, s);
     tok_staging.record(dev, s);
-    if (!skip_embed)
+    if (!skip_embed) {
+        prefetch_engram(rows);
         embed_tokens(n, b.images);
+    }
 }
 FfnRank TargetRankState::make_ffn(i32 l, i32 n) {
     return {
@@ -195,23 +209,30 @@ std::unique_ptr<DecodeGraph> TargetRankState::capture_full(i32 n, bool ret) {
         mega_ffn->prepare_capture(l, rank, make_ffn(l, n));
     auto g = std::make_unique<DecodeGraph>(dev, s);
     const bool ok = g->capture([&] {
-        if (n > 0)
-            embed_tokens(n, {});
-        for (i32 l = 0; l < kLayers; ++l) {
-            if (n > 0 && (l == 1 || l == 14))
-                engram->apply_rank_p2p(l, {work.hist_ptr(), work.res.data(), n, s, nullptr}, rank);
+        try {
             if (n > 0) {
-                const bool fp =
-                    l > 0 && target_can_fuse_ffn_post({l - 1, n, true, draft != nullptr});
-                forward_attn(l, n, true, ret, fp);
-                prepare_ffn(l, n);
+                prefetch_engram(n);
+                embed_tokens(n, {});
             }
-            mega_ffn->enqueue_rank_capture(l, rank, make_ffn(l, n));
-            if (n > 0 && !target_can_fuse_ffn_post({l, n, true, draft != nullptr})) {
-                const bool solo = l + 1 == 1 || l + 1 == 14 || l + 1 == kLayers;
-                ck(mhc_post(work.out.data(), work.res.data(), ptr<float>(work.fmix),
-                            work.res.data(), n, kH, s, solo));
+            for (i32 l = 0; l < kLayers; ++l) {
+                if (n > 0 && (l == 1 || l == 14))
+                    apply_engram(l, nullptr, n);
+                if (n > 0) {
+                    const bool fp =
+                        l > 0 && target_can_fuse_ffn_post({l - 1, n, true, draft != nullptr});
+                    forward_attn(l, n, true, ret, fp);
+                    prepare_ffn(l, n);
+                }
+                mega_ffn->enqueue_rank_capture(l, rank, make_ffn(l, n));
+                if (n > 0 && !target_can_fuse_ffn_post({l, n, true, draft != nullptr})) {
+                    const bool solo = l + 1 == 1 || l + 1 == 14 || l + 1 == kLayers;
+                    ck(mhc_post(work.out.data(), work.res.data(), ptr<float>(work.fmix),
+                                work.res.data(), n, kH, s, solo));
+                }
             }
+        } catch (...) {
+            join_engram();
+            throw;
         }
     });
     return ok ? std::move(g) : nullptr;
@@ -221,6 +242,8 @@ void TargetRankState::prepare_graphs(i32 max_rows, bool capture) {
     auto* const s = stream.get();
     stream.synchronize();
     gcap = max_rows, graphs.clear(), empty_graph.reset(), gstorage.reset();
+    if (max_rows > 0)
+        attn.reserve_retained_decode(max_rows);
     if (max_rows == 0 || (!capture && !ret_verify))
         return;
     if (capture) {
@@ -423,19 +446,28 @@ sz TargetRankState::device_bytes() const noexcept {
                        s_bf16, s_bf16_shard, s_log, handoff_anc) +
            (vision ? vision->device_bytes() : 0) + (draft ? draft->device_bytes() : 0);
 }
+void TargetState::synchronize() const {
+    std::exception_ptr failure;
+    const auto drain = [&](const auto& work) {
+        try {
+            work.synchronize();
+        } catch (...) {
+            if (!failure)
+                failure = std::current_exception();
+        }
+    };
+    for (const auto& r : ranks)
+        if (r)
+            drain(r->stream);
+    if (engram)
+        drain(*engram);
+    if (failure)
+        std::rethrow_exception(failure);
+}
 void TargetState::apply_engram(i32 l) const {
-    std::array<EngramRankBatch, kRanks> eb{};
-    for (sz i = 0; i < kRanks; ++i) {
-        const auto& r = *ranks[i];
-        eb[i] = {
-            r.work.hist_ptr(),
-            r.work.res.data(),
-            r.rows,
-            r.stream.get(),
-            r.has_img ? ptr<uint16_t>(r.img_rows) : nullptr,
-        };
-    }
-    engram->apply(l, eb);
+    for (const auto& r : ranks)
+        if (r->rows != 0)
+            r->apply_engram(l, r->has_img ? ptr<uint16_t>(r->img_rows) : nullptr, r->rows);
 }
 FfnRank TargetState::run_layer_attn(TargetRankState& r, TargetLayerSlot slot) {
     const bool ret = slot.ret_dec;
@@ -505,7 +537,7 @@ void TargetState::run_eager_layers(const TargetForwardPrep& p) const {
 TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
                          const SglangGpuRuntimeV2& api, void* gpu_ctx, SglangGpuCommGroupV2* group,
                          TargetModelConfig cfg)
-    : state_(std::make_shared<TargetState>()) {
+    : state_(new TargetState(), &detail::release_target) {
     state_->gpu = &api, state_->gpu_ctx = gpu_ctx, state_->group = group,
     state_->parallel = cfg.parallel;
     std::array<const RankWeights*, kRanks> weights{};
@@ -609,8 +641,6 @@ void TargetModel::prepare_decode_graphs(i32 max_rows, bool capture, bool ret_ver
     }
     for (const auto& s : state_->ranks) {
         s->ret_verify = ret_verify;
-        if (max_rows > 0)
-            s->attn.reserve_retained_decode(max_rows);
         s->prepare_graphs(max_rows, capture);
     }
 }
@@ -675,26 +705,33 @@ void TargetModel::forward(const std::array<TargetRankBatch, kRanks>& batches, bo
         prepare_attention(specs, pure_graph);
     }
     const auto p = std::exchange(state_->prep, {});
-    for (sz i = 0; i < kRanks; ++i) {
-        const auto& b = tp ? batches[0] : batches[i];
-        state_->ranks[i]->prepare_tokens(b, p.brows[i], p.all_fused && !b.tokens.empty());
-    }
-    if (p.all_fused) {
-        if (tp ? state_->try_launch_tp_graph(p) : state_->try_launch_fused_graph(p))
-            return;
+    try {
         for (sz i = 0; i < kRanks; ++i) {
-            auto& r = *state_->ranks[i];
             const auto& b = tp ? batches[0] : batches[i];
-            if (r.rows != 0) {
-                const DeviceGuard g(r.dev);
-                r.embed_tokens(std::max(r.rows, p.brows[i]), b.images);
+            state_->ranks[i]->prepare_tokens(b, p.brows[i], p.all_fused && !b.tokens.empty());
+        }
+        if (p.all_fused) {
+            if (tp ? state_->try_launch_tp_graph(p) : state_->try_launch_fused_graph(p))
+                return;
+            for (sz i = 0; i < kRanks; ++i) {
+                auto& r = *state_->ranks[i];
+                const auto& b = tp ? batches[0] : batches[i];
+                if (r.rows != 0) {
+                    const DeviceGuard g(r.dev);
+                    r.prefetch_engram(r.rows);
+                    r.embed_tokens(std::max(r.rows, p.brows[i]), b.images);
+                }
             }
         }
+        if (tp)
+            state_->run_tp_eager_layers(p);
+        else
+            state_->run_eager_layers(p);
+    } catch (...) {
+        for (const auto& r : state_->ranks)
+            r->join_engram();
+        throw;
     }
-    if (tp)
-        state_->run_tp_eager_layers(p);
-    else
-        state_->run_eager_layers(p);
 }
 std::span<const float> TargetModel::logits(i32 rank, std::span<const i32> rows) {
     const TargetScoreRange all{0, rows.size()};
@@ -835,7 +872,6 @@ void TargetModel::quiesce_kv_transfer() const {
         state_->kv_xfer->quiesce();
 }
 void TargetModel::synchronize() const {
-    for (const auto& r : state_->ranks)
-        r->stream.synchronize();
+    state_->synchronize();
 }
 }

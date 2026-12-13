@@ -1,16 +1,15 @@
 #include "sglang/serving_http/endpoints.h"
 #include <array>
-#include <cerrno>
 #include <charconv>
 #include <ctime>
 #include <poll.h>
 #include <random>
-#include <sys/socket.h>
 #include <unistd.h>
 
 namespace sglang::serving_http {
 namespace {
 using Clock = std::chrono::steady_clock;
+using Wire = Socket::Wire;
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
 constexpr auto kEvSse = "text/event-stream; charset=utf-8", kJson = "application/json",
@@ -28,12 +27,19 @@ constexpr auto json_mt = [](Sv ct) {
     const auto m = trim_ws(ct.substr(0, ct.find(';')));
     return low_eq(m, kJson) || (m.size() > 5 && m.ends_with("+json"));
 };
-bool sock_send(const Socket& s, Sv b, bool sd = false) {
-    return sglang::serving_http::send_all(s.fd_, b, sd ? nullptr : s.stop_);
+bool trailers(const Socket& s) {
+    return s.receipt_ && s.receipt_->trailers;
 }
 bool write_resp(const Socket& s, Sv st, Sv ct, Sv body, Sv extra = "", bool head = false) {
-    const bool ok = sglang::serving_http::write_http(s.fd_, st, ct, body, extra, true, head,
-                                                     st == kUnavail ? nullptr : s.stop_);
+    if (s.wire_ != Wire::idle)
+        return false;
+    const bool keep = s.receipt_ && s.receipt_->keep_alive && st == kOk;
+    head = head || (s.receipt_ && s.receipt_->head);
+    s.wire_ = Wire::failed;
+    const HttpPayload payload{.ctype = ct, .body = body};
+    const bool ok = write_http(s.fd_, st, payload, extra, !keep, head, s.stop_, trailers(s));
+    if (ok)
+        s.wire_ = keep ? Wire::reusable : Wire::complete;
     return s.record_response(snum(st), !ok), ok;
 }
 void wframe_err(const Socket& c, const HttpRequestView& in, const NGen* d, Sv st, Sv msg) {
@@ -70,6 +76,7 @@ struct BackendInfo {
     int draft_seed_min_rows = 0;
     int draft_seed_max_rows = 0;
     U64 startup_monotonic_ns = 0;
+    Str engram_offload;
 };
 int j_int(const JObj& o, Sv k, int def = 0) {
     const auto* v = json::get(o, k);
@@ -112,8 +119,9 @@ bool j_bool(const JObj& o, Sv k, bool def = false) {
     return def;
 }
 BackendInfo read_backend(const Tokenizer& tok) {
+    constexpr json::OrderedMember members[]{{"engram_offload", true}};
     const auto raw = tok.query_json("backend");
-    const auto parsed = json::parse(raw, json::ParseOptions{});
+    const auto parsed = json::parse(raw, {.ordered_members = members});
     const auto* o = parsed.object();
     if (o == nullptr)
         throw Run("Model returned invalid backend JSON");
@@ -136,6 +144,9 @@ BackendInfo read_backend(const Tokenizer& tok) {
     b.draft_seed_min_rows = j_int(*o, "draft_seed_min_rows", 0);
     b.draft_seed_max_rows = j_int(*o, "draft_seed_max_rows", 0);
     b.startup_monotonic_ns = j_u64(*o, "startup_monotonic_ns", 0);
+    if (const auto* v = json::get(*o, "engram_offload");
+        v != nullptr && v->ordered_object() != nullptr)
+        b.engram_offload = model_json(*v);
     return b;
 }
 double startup_seconds(const Tokenizer& tok, Clock::time_point started_at) {
@@ -222,7 +233,8 @@ Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const To
         "dep_max_target_rows_per_rank", J(hd, dm.max_target_rows_per_rank),
         "dep_max_waiting_per_rank", J(hd, dm.max_waiting_per_rank), "internal_states",
         R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)), "lmcache",
-        J(lmc.has_value(), R(lmc ? lmc->raw_json : Str{})));
+        J(lmc.has_value(), R(lmc ? lmc->raw_json : Str{})), "engram_offload",
+        J(!b.engram_offload.empty(), R(b.engram_offload)));
 }
 bool check_req_headers(const HttpRequestView& in, const Socket& c, const NGen* ng) {
     const auto p = matchable_route_path(in.path);
@@ -248,10 +260,6 @@ bool check_req_headers(const HttpRequestView& in, const Socket& c, const NGen* n
         return wframe_err(c, in, ng, e.status, e.what()), false;
     }
 }
-constexpr auto es_send = [](EventStream& e, Sv b) {
-    const bool ok = sock_send(*e.conn_, b);
-    return ok ? (void)(e.last_ = Clock::now()) : e.conn_->record_response(200, true), ok;
-};
 bool vhost(Sv a) {
     if (a.empty() || a.find_first_of("\r\n\0/\\@?#"sv) != Sv::npos)
         return false;
@@ -326,6 +334,9 @@ ServingApp::ServingApp(ServingAppOptions opts, SglangCapabilityV1 model_cap,
 ServingApp::~ServingApp() {
     stop();
 }
+int ServingApp::dp_size() const noexcept {
+    return state_->svc->config().dp_size;
+}
 bool ServingApp::ready() const noexcept {
     try {
         return state_ && !serving_cancelled(*state_->conns).load() && state_->svc->ready();
@@ -340,13 +351,14 @@ void ServingApp::quiesce(std::chrono::milliseconds timeout) {
     if (!state_)
         return;
     serving_ctl_wait(*state_->conns, timeout);
+    serving_ctl(*state_->conns, false);
     state_->svc->quiesce();
 }
 void ServingApp::stop() noexcept {
     if (!state_)
         return;
     try {
-        serving_ctl(*state_->conns, 2);
+        serving_ctl(*state_->conns, true);
     } catch (const std::exception& e) {
         (void)e;
     }
@@ -354,8 +366,10 @@ void ServingApp::stop() noexcept {
 }
 void ServingApp::handle(const HttpRequestView& request) {
     if (!state_) {
-        write_http(request.fd, "503 Service Unavailable", kJson,
-                   R"({"error":"Model unavailable"})");
+        const bool marked = request.receipt && request.receipt->trailers;
+        const HttpPayload payload{.ctype = kJson, .body = R"({"error":"Model unavailable"})"};
+        write_http(request.fd, kUnavail, payload, "", true, request.method == "HEAD", nullptr,
+                   marked);
         if (request.receipt)
             request.receipt->complete(503, true, false);
         return;
@@ -532,18 +546,27 @@ Socket::Socket(int fd, std::shared_ptr<HttpReceipt> r, const std::atomic<bool>& 
 }
 Socket::~Socket() {
     if (receipt_) {
-        if (status_ != 0 || failed_)
-            receipt_->complete(status_, failed_, false);
+        const bool reuse = wire_ == Wire::reusable && !failed_;
+        receipt_->complete(status_, failed_ || (wire_ != Wire::complete && !reuse), false, reuse);
     } else if (fd_ >= 0) {
         ::close(fd_);
     }
 }
 Socket::Socket(Socket&& o) noexcept
     : fd_(std::exchange(o.fd_, -1)), receipt_(std::move(o.receipt_)), stop_(o.stop_),
-      status_(o.status_), failed_(o.failed_) {
+      status_(o.status_), failed_(o.failed_), wire_(o.wire_) {
+}
+int Socket::dp_rank() const noexcept {
+    return static_cast<int>(receipt_->dp_rank);
+}
+void Socket::check_dp_rank(const Val* pin) const {
+    req(!has(pin) || pin->unsigned_integer() == static_cast<U64>(dp_rank()),
+        "data_parallel_rank must match the listener rank");
 }
 void Socket::record_response(int s, bool f) const {
-    status_ = s, failed_ = f;
+    if (status_ == 0)
+        status_ = s;
+    failed_ = failed_ || f;
 }
 Sv HttpRequest::route_path() const {
     return matchable_route_path(path);
@@ -575,16 +598,10 @@ TokenizationRoute tokenization_route(Sv p, bool post) {
                                                   : TokenizationRoute::none;
 }
 bool disconnected(const Socket& s) {
-    if (stopped(s))
+    if (s.wire_ == Wire::failed || stopped(s))
         return true;
-    pollfd p(s.fd_, POLLIN | POLLRDHUP, 0);
-    if (::poll(&p, 1, 0) <= 0)
-        return false;
-    const auto ev = static_cast<unsigned>(p.revents);
-    char ch = 0;
-    return (ev & (kTerm | static_cast<unsigned>(POLLRDHUP))) != 0U ||
-           ((ev & static_cast<unsigned>(POLLIN)) != 0U &&
-            ::recv(s.fd_, &ch, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
+    pollfd p{s.fd_, 0, 0};
+    return ::poll(&p, 1, 0) > 0 && (static_cast<unsigned>(p.revents) & kTerm) != 0U;
 }
 bool wjson(const Socket& s, Sv st, Sv body, bool head) {
     return write_resp(s, st, kJson, body, "", head);
@@ -624,79 +641,118 @@ bool want(const Socket& s, Sv st, Sv ty, Sv m) {
 EventStream::EventStream(const Socket& c, Format f) : conn_(&c), fmt_(f) {
 }
 EventStream::~EventStream() {
-    if (last_ && !ended_)
-        conn_->record_response(200, true);
+    if (started() && conn_->wire_ == Wire::streaming)
+        fail_wire();
+}
+bool EventStream::started() const {
+    return last_.has_value();
+}
+bool EventStream::fail_wire() const {
+    conn_->wire_ = Wire::failed;
+    conn_->record_response(started() ? 200 : 499, true);
+    return false;
 }
 bool EventStream::start() {
-    if (last_)
-        return true;
-    Str h;
-    cat(h, "HTTP/1.1 200 OK\r\nContent-Type: ", fmt_ == Format::sse ? kEvSse : kNdj,
-        "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    const bool ok = sock_send(*conn_, h);
-    if (ok)
-        last_ = Clock::now();
-    return conn_->record_response(ok ? 200 : 499, !ok), ok;
+    return batch_ != Batch::discarded && open();
+}
+bool EventStream::open() {
+    if (started())
+        return conn_->wire_ == Wire::streaming;
+    if (conn_->wire_ != Wire::idle)
+        return false;
+    conn_->wire_ = Wire::failed;
+    const Sv ct = fmt_ == Format::sse ? kEvSse : kNdj;
+    if (!start_stream(conn_->fd_, ct, trailers(*conn_), conn_->stop_))
+        return fail_wire();
+    conn_->wire_ = Wire::streaming;
+    conn_->record_response(200, false);
+    last_ = Clock::now();
+    return true;
+}
+bool EventStream::send(Sv data) {
+    if (!send_chunk(conn_->fd_, data, conn_->stop_))
+        return fail_wire();
+    last_ = Clock::now();
+    return true;
 }
 bool EventStream::poll() {
-    if (!buf_.empty() && !flush())
+    if (batch_ == Batch::discarded || (started() && conn_->wire_ != Wire::streaming))
         return false;
     if (disconnected(*conn_))
-        return conn_->record_response(last_ ? 200 : 499, true), false;
-    return !last_ || fmt_ != Format::sse || Clock::now() - *last_ < 15s ||
-           es_send(*this, ": keep-alive\n\n");
+        return fail_wire();
+    return !last_ || fmt_ != Format::sse || Clock::now() - *last_ < 15s || send(": keep-alive\n\n");
 }
 bool EventStream::write(Sv payload, Opt<Sv> ev) {
     if (!start())
         return false;
-    Str f;
-    if (fmt_ != Format::sse)
-        cat(f, payload, "\n");
-    else if (ev && !ev->empty())
-        cat(f, "event: ", *ev, "\ndata: ", payload, "\n\n");
-    else
-        cat(f, "data: ", payload, "\n\n");
-    if (corked_) {
-        buf_ += f;
-        return true;
-    }
-    return es_send(*this, f);
+    append(payload, ev);
+    return batch_ == Batch::pending || flush();
 }
-void EventStream::begin_batch() {
-    corked_ = true;
+void EventStream::append(Sv payload, Opt<Sv> ev) {
+    const bool sse = fmt_ == Format::sse;
+    const bool named = sse && ev && !ev->empty();
+    const auto extra =
+        (sse ? "data: \n\n"sv.size() : 1U) + (named ? "event: \n"sv.size() + ev->size() : 0U);
+    buf_.reserve(buf_.size() + extra + payload.size());
+    if (named)
+        cat(buf_, "event: ", *ev, "\n");
+    if (sse)
+        cat(buf_, "data: ", payload, "\n\n");
+    else
+        cat(buf_, payload, "\n");
+}
+bool EventStream::begin_batch() {
+    if (batch_ != Batch::ready)
+        return false;
+    batch_ = Batch::pending;
+    return true;
 }
 bool EventStream::flush() {
-    corked_ = false;
+    if (batch_ == Batch::discarded || conn_->wire_ == Wire::failed)
+        return false;
+    batch_ = Batch::ready;
     if (buf_.empty())
         return true;
-    Str tmp;
-    tmp.swap(buf_);
-    return es_send(*this, tmp);
+    const bool ok = send(buf_);
+    buf_.clear();
+    return ok;
 }
 void EventStream::cancel_batch() noexcept {
-    corked_ = false;
+    batch_ = Batch::discarded;
     buf_.clear();
+    conn_->record_response(0, true);
+}
+bool EventStream::wave(int op) {
+    if (op > 0)
+        return begin_batch();
+    if (op == 0)
+        return flush();
+    cancel_batch();
+    return true;
 }
 bool EventStream::end() {
-    if (!flush())
+    if (!started() || batch_ != Batch::ready)
         return false;
-    if (ended_ || !start())
-        return ended_;
-    return ended_ = true;
+    if (conn_->wire_ != Wire::streaming)
+        return conn_->wire_ == Wire::complete;
+    return finish_wire();
+}
+bool EventStream::end_error(std::initializer_list<Event> events) {
+    if (events.size() == 0 || !open())
+        return false;
+    cancel_batch();
+    for (const auto& event : events)
+        append(event.payload, event.name);
+    return send(buf_) && finish_wire();
+}
+bool EventStream::finish_wire() {
+    if (disconnected(*conn_) || !finish_chunks(conn_->fd_, trailers(*conn_), conn_->stop_))
+        return fail_wire();
+    conn_->wire_ = Wire::complete;
+    return true;
 }
 std::function<bool(int)> wave_batch(EventStream& st, bool enabled) {
-    return [&st, enabled](int op) {
-        if (!enabled)
-            return true;
-        if (op > 0) {
-            st.begin_batch();
-            return true;
-        }
-        if (op == 0)
-            return st.flush();
-        st.cancel_batch();
-        return true;
-    };
+    return [&st, enabled](int op) { return !enabled || st.wave(op); };
 }
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb) {
     const MediaViews vs(pr.parts);
@@ -731,7 +787,6 @@ Dres vision_generate(const Tokenizer& m, Bsvc& svc, int slot, const MediaPrompt&
         return cb.is_cancelled && cb.is_cancelled() ? canc : Dres{};
     const auto md = vision_encode(m, pr, cb);
     const auto& ids = m.profile().tool_call_parser == "deepseek_v41" ? exp : pr.template_ids;
-    return md ? svc.generate(slot, ids, opt, cb, md, pr.expanded_tokens, nullptr, con, {}, dp)
-              : canc;
+    return md ? svc.generate(slot, ids, opt, cb, dp, con, md, pr.expanded_tokens) : canc;
 }
 }

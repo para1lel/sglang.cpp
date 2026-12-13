@@ -1,6 +1,6 @@
 # Dynamic plugin architecture and governance
 
-`sglang.cpp` splits its inference runtime into a thin, business-logic-free host (`core/`, building `sglang-server`) and **9 all-dynamic V2 `.so` plugins** under `packages/`. The host links only `sglang_runtime`, `sglang_json`, `dl`, and `pthread`—never CUDA, NCCL, ICU, OpenSSL, HTTP, scheduler, or model libraries—and loads plugins selected by a trusted local manifest (`--plugin-manifest`, defaulting to `runtime.json` beside `sglang-server`).
+`sglang-server` in `core/` links only `sglang_runtime`, `sglang_json`, `dl` and `pthread`. A trusted local manifest selects among nine dynamic V2 plugins in `packages/`. `--plugin-manifest` defaults to `runtime.json` beside the executable. The [DEP4 gateway](deepseek-v41-agentx.md#native-dep4-gateway) runs Envoy and llm-d as external processes.
 
 Built-in manifests compose subsets without recompiling the host:
 
@@ -19,13 +19,13 @@ Dependencies form a strict acyclic DAG from higher tiers to lower tiers. Sibling
 | 0 | `core/` (`sglang-server`, host) | Host control plane (`SglangHostV2`) | None | `dlopen`/`dlclose`, manifest diffing, SemVer topo-sort, `signalfd`, async control queue, CUDA DSO pinning. |
 | 1 | `runtime-cuda` (`1.0.0`) | `sglang.runtime.gpu` `1.0.0` | None | CUDA arenas, stream-ordered loans, TP2/4-GPU MNNVL/NCCL collectives, TP4/TEP4/DEP4 placement/exchange, graph recovery. |
 | 1 | `tokenizer-codec` (`1.0.0`) | `sglang.tokenizer` `1.0.0` | None | BPE/ICU tokenization, EBNF/regex/JSON-Schema/Qwen-tools constraints, CPU RGB image/video preprocessing. |
-| 1 | `kvcache-lmcache` (`1.0.0`) | `sglang.kvcache.external` `1.0.0` | None | DeepSeek composition only: standalone CPU-only LMCache `v0.5.9` supervisor, POSIX `AF_UNIX`/SHM IPC, `O_DIRECT` L2 disk KV pool, `<1 µs` key directory, telemetry. |
+| 1 | `kvcache-lmcache` (`1.0.0`) | `sglang.kvcache.external` `1.0.0` | None | DeepSeek only. Supervises CPU-only LMCache `v0.5.9`, shared DRAM, disk, prefix hints and statistics. |
 | 1 | `ops-qwen` (`1.0.0`) | `sglang.ops.qwen` `1.0.0` | None | Qwen SM100 `.cu` kernels (FP8/BF16 GEMM, MXFP8 GQA, GDN/ReplaySSM, MTP vocab, sampling, vision, rows). |
-| 1 | `ops-deepseek-v41` (`1.0.0`) | `sglang.ops.deepseek_v41` `1.0.0` | None | DeepSeek-V4.1-Flash SM100 `.cu` kernels (zero-DeepGEMM FP8/FP4 GEMM, MegaMoE, sparse MLA, mHC, DSpark, vision, 256-token KV gather/scatter) via pure-C11 `include/sglang/ops_deepseek_v41/abi.h`. |
+| 1 | `ops-deepseek-v41` (`1.0.0`) | `sglang.ops.deepseek_v41` `1.0.0` | None | DeepSeek-V4.1-Flash SM100 `.cu` kernels (zero-DeepGEMM FP8/FP4 GEMM, MegaMoE, sparse MLA, mHC, DSpark, vision, host and P2P Engram gathers, 256-token KV gather/scatter) via pure-C11 `include/sglang/ops_deepseek_v41/abi.h`. |
 | 2 | `model-qwen` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.ops.qwen ^1.0.0`, `sglang.tokenizer ^1.0.0` | Pure-C++ Qwen3.8-27B-FP8 weights, TP1/TP2 sessions, prefix/GDN cache, MTP4 graphs, templates, parsers. |
-| 2 | `model-deepseek-v41` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.ops.deepseek_v41 ^1.0.0`, `sglang.tokenizer ^1.0.0` | Pure-C++23 DeepSeek-V4.1-Flash weights, TP4/TEP4/DEP4 sessions, Engram/mHC, DSpark K0/K5, async KV page staging/transfer, templates, parsers (split from `ops-deepseek-v41`). |
-| 3 | `inference-engine` (`1.0.0`) | `sglang.engine` `1.0.0` | `sglang.model ^2.0.0`, optional `sglang.kvcache.external ^1.0.0` | Model-agnostic request admission, batch/DEP4 wave scheduler, generic page cache directory, optional async external KV offload/staging, profiling, cancellation. |
-| 4 | `serving-http` (`1.0.0`) | `sglang.serving.http` `1.0.0` | Optional `sglang.engine ^1.0.0`, optional `sglang.model ^2.0.0` | Loopback HTTP/1.1 listener, OpenAI/Anthropic/Ollama/Decisions/native APIs, media codecs, telemetry, `/_runtime` endpoints. |
+| 2 | `model-deepseek-v41` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.ops.deepseek_v41 ^1.0.0`, `sglang.tokenizer ^1.0.0` | Pure-C++23 DeepSeek-V4.1-Flash weights, TP4/TEP4/DEP4 sessions, Engram placement and prefetch, mHC, DSpark K0/K5, async KV page staging/transfer, templates, parsers (split from `ops-deepseek-v41`). |
+| 3 | `inference-engine` (`1.0.0`) | `sglang.engine` `1.0.0` | `sglang.model ^2.0.0`, optional `sglang.kvcache.external ^1.0.0` | Admission on the supplied DP rank, batching, wave scheduling, page directory, external KV transfers, profiling, cancellation. |
+| 4 | `serving-http` (`1.0.0`) | `sglang.serving.http` `1.0.0` | Optional `sglang.engine ^1.0.0`, optional `sglang.model ^2.0.0` | Loopback HTTP/1.1 listeners per DP rank, OpenAI/Anthropic/Ollama/Decisions/native APIs, media codecs, telemetry, `/_runtime` endpoints. |
 
 ## Narrow C11 ABI and ownership contract
 
@@ -38,7 +38,9 @@ Every plugin exports only `sglang_plugin_v2` returning `const SglangPluginV2*` (
 - `core/include/sglang/abi/model.h`: `sglang.model` (`SglangModelV2`, scalar profile, chat/parser/media/session lifecycle, plus optional async KV page staging/transfer hooks: `SglangModelKvStagingV2`, `kv_staging_acquire`, `kv_staging_release`, `kv_pages_export_async`, `kv_pages_import_async`, `kv_transfer_wait`).
 - `core/include/sglang/abi/engine.h`: `sglang.engine` (`SglangEngineV2`, submit, cancel, control, status, ready).
 
-Model-private kernel splits may use a private flat POD launcher table between one `ops-<family>` and one `model-<family>` (for example, `sglang.ops.qwen` in `packages/ops-qwen/include/sglang/ops_qwen/abi.h` and `sglang.ops.deepseek_v41` in `packages/ops-deepseek-v41/include/sglang/ops_deepseek_v41/abi.h`). Private kernel ABIs are not shipped in the core SDK and must not be consumed by other packages.
+Each `ops-<family>` may share a private flat POD launcher table exclusively with its matching `model-<family>`. The core SDK excludes these tables.
+
+Deploy `model-deepseek-v41` and `ops-deepseek-v41` together. The model requires private ABI V3, exact table size and `engram_gather_host`. Mixed V2/V3 pairs fail to bind. The public ABI and `sglang.ops.deepseek_v41` version `1.0.0` remain unchanged.
 
 | Object / mechanism | Ownership and contract |
 | --- | --- |
@@ -51,6 +53,34 @@ Model-private kernel splits may use a private flat POD launcher table between on
 | `SGLANG_PLUGIN_FLAG_NO_DLCLOSE` | Intentionally skips `dlclose` on teardown. A failed `stop` also skips `dlclose` and calls `report_fatal`. |
 
 Plugins load with `RTLD_NOW | RTLD_LOCAL` and unload in reverse-topological order (respecting both declared dependencies and runtime `resolve` edges). Because `dlclose` unmaps plugin code, non-trivial `thread_local` destructors (`__cxa_thread_atexit`), `atexit` handlers, and `STB_GNU_UNIQUE` symbols (`-fno-gnu-unique`) are forbidden in all plugins.
+
+### DeepSeek external KV storage
+
+After loading, cap `MemAvailable` by ancestor cgroup headroom. Apply smaller limits before rounding. Each tier needs one 229,376-byte slot (227,840-byte payload).
+
+| Tier | Startup limit |
+| --- | --- |
+| DRAM | `min(adjusted_RAM/2, free_shm − min(1 GiB, floor(free_shm/20)))` using available `/dev/shm` bytes. Round down to 4,096 bytes. |
+| Disk | Half the available disk space rounded down to whole slots, capped at 262,144 files (56 GiB). Requires `O_DIRECT`. |
+
+HBM exports directly to shared DRAM. At ≥80% committed occupancy, spill eligible LRU pages to ≤70%. Stores reserve `min(64, slots − ceil(0.8 × slots))` DRAM slots for reads, including staging. One `LMCacheFSClient` reads ≤4 keys concurrently per ordered batch. Another handles spills. Discard entries failing padded-slot CRC32. Reverse touches favor prefix roots. Disk hits use temporary DRAM.
+
+Deploy matching native plugin and Python bridge (private protocol v4). Contention preserves prefix hints. Fatal spill or uncertain disk completion terminates the daemon.
+
+**Idle reset or flush** drains work including metrics probes. Only confirmed CLEAR advances the engine epoch and cumulative `clears`. Disk denial preserves `salt_gen`. Failed attachment or uncertain CLEAR disables reuse and hides hints. Retry while idle after daemon loss or failed startup. Recovery requires daemon retirement, then same-connection HELLO and CLEAR (`salt_gen=1`).
+
+| Server option | Required behavior |
+| --- | --- |
+| `--lmcache-disable` | Disable external KV reuse independently of Engram. |
+| `--lmcache-dram-gb` | Lower DRAM cap (GiB). |
+| `--lmcache-disk-dir` | Disk root (default `/data0/shared/dongwu.chen/tmp`). |
+| `--lmcache-disk-gb` | Lower disk cap (GiB). |
+| `--lmcache-min-load-pages` | Minimum prefix pages, 1–65,536 (default 4). |
+| `--lmcache-io-threads` | Asynchronous workers, 1–16 (default 2). |
+| `--lmcache-python` | Python wrappers must preserve inherited socket FD 3. |
+| `--lmcache-socket` | Unused Linux AF_UNIX path ≤107 bytes. Parent must support private subdirectories and `RENAME_NOREPLACE`. Foreign sockets block recovery until removed. |
+
+Replace retired `--lmcache-staging-gb` with `--lmcache-dram-gb`. See [runtime checks](deepseek-v41-agentx.md#native-memory-checks).
 
 ## Dynamic plug, unplug, and incremental hot-reload
 
@@ -75,7 +105,7 @@ Use these rules when adding features so the framework stays modular, hot-swappab
 
 ### When to add to an existing plugin
 
-Add a feature to an existing plugin when **all three** hold: (1) it shares the same lifecycle and state boundary, (2) it introduces no heavy optional external runtime, and (3) the plugin stays at or below a **24,000 physical LOC soft buffer** (keeping 6,000 lines of headroom under the hard 30,000-line cap).
+Extend a plugin only within its lifecycle and state boundary. Introduce no heavy optional runtime. Keep the 24,000-line soft limit and 6,000-line headroom.
 
 | Feature area | Target plugin |
 | --- | --- |
@@ -83,7 +113,7 @@ Add a feature to an existing plugin when **all three** hold: (1) it shares the s
 | Admission control, batch/DEP4 wave scheduling, cancellation, generic prefix/page cache coordination, profiling hooks | `inference-engine` |
 | CUDA memory arenas, stream-ordered loans, TP/DEP collectives, GPU placement, graph capture/recovery | `runtime-cuda` |
 | Tokenizers, constrained decoding grammars (EBNF/regex/JSON Schema), CPU RGB media preprocessing | `tokenizer-codec` |
-| External L2 KV cache supervision, POSIX IPC/SHM staging, shared disk offload/reload, L2 telemetry | `kvcache-lmcache` |
+| External KV daemon, DRAM and disk pools, transfers, cache statistics | `kvcache-lmcache` |
 | Model weights, layer execution, KV/SSM cache layout, chat templates, reasoning/tool parsers, model-specific kernels | `model-<family>` (or `ops-<family>` if kernel-split) |
 
 ### When to create a new plugin

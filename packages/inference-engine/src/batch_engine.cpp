@@ -717,8 +717,9 @@ struct BatchEngine final : EngineService {
         const Lock lk(mu);
         cv.notify_all();
     }
-    bool wait_for_generation(TP started, TP deadline,
+    bool wait_for_generation(int dp_rank, TP started, TP deadline,
                              const std::function<bool()>& cancelled) override {
+        (void)dp_rank;
         ULock lk(mu);
         if (closing || fail || probe || cancelled())
             return false;

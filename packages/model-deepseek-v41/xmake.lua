@@ -15,7 +15,7 @@ target("sglang-model-deepseek-v41")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"))
     add_rpathdirs(path.join(toolkit, "lib"))
-    add_syslinks("cudart", "cuda")
+    add_syslinks("cudart", "cuda", "pthread")
     add_links("icuuc", "icudata", "crypto")
     add_files("src/*.cpp", "src/attention/*.cpp", "src/engram/*.cpp", "src/dspark/*.cpp",
               "src/ffn/*.cpp", "src/protocol/*.cpp", "src/vision/*.cpp")

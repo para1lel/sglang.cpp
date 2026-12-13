@@ -16,7 +16,7 @@
 namespace sglang::deepseek_v41 {
 namespace {
 constexpr size_t kPageBytes = static_cast<size_t>(SGLANG_MODEL_DEP_PAGE_BYTES_V2);
-constexpr size_t kPageIdBytes = static_cast<size_t>(kv_staging_max_pages) * sizeof(uint32_t);
+static_assert(kv_staging_max_pages == SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES);
 constexpr int32_t kOk = SGLANG_MODEL_V2_OK;
 constexpr int32_t kErr = SGLANG_MODEL_V2_ERROR;
 constexpr int32_t kInv = SGLANG_MODEL_V2_INVALID;
@@ -110,10 +110,9 @@ struct GpuXferChannel {
     DeviceStream xfer_stream;
     DeviceEvent compute_done;
     DeviceBuffer dev_flat;
-    DeviceBuffer dev_page_ids;
     explicit GpuXferChannel(int device)
         : dev(device), xfer_stream(device), compute_done(device),
-          dev_flat(device, kv_staging_slot_bytes), dev_page_ids(device, kPageIdBytes) {
+          dev_flat(device, kv_staging_slot_bytes) {
     }
 };
 struct StagingSlot {
@@ -126,7 +125,6 @@ struct StagingSlot {
     int32_t active_gpus = 0;
     std::array<int32_t, dep_ranks> active_gpu_idx{};
     PinnedHostBuffer host_pages;
-    PinnedHostBuffer host_page_ids;
     std::array<DeviceEvent, dep_ranks> xfer_done;
 };
 struct SubmitResult {
@@ -205,7 +203,6 @@ struct KvTransferImpl {
                 auto& sl = slots[(static_cast<size_t>(r) * kv_staging_slots_per_rank) + s];
                 sl.dp_rank = r;
                 sl.host_pages = PinnedHostBuffer(kv_staging_slot_bytes);
-                sl.host_page_ids = PinnedHostBuffer(kPageIdBytes);
                 if (tp_replicated) {
                     for (int g = 0; g < dep_ranks; ++g)
                         sl.xfer_done[g] = DeviceEvent(st.ranks[g]->dev);
@@ -257,8 +254,9 @@ struct KvTransferImpl {
             clear_submitting(spec.handle, {});
             return set_err(err, kErr, "Missing ops-deepseek-v41 gather_kv_pages_256");
         }
-        std::memcpy(sl.host_page_ids.data, spec.page_ids,
-                    static_cast<size_t>(spec.page_count) * sizeof(uint32_t));
+        SglangOpsDeepSeekKvGatherV1 req{};
+        std::copy_n(spec.page_ids, spec.page_count, req.page_ids.ids);
+        req.num_pages = spec.page_count;
         auto& ch = *channels[gpu_idx];
         try {
             const std::scoped_lock enq_lock(ch.enqueue_mu);
@@ -266,18 +264,11 @@ struct KvTransferImpl {
             cudaStream_t xs = ch.xfer_stream.get();
             check_cuda(cudaEventRecord(ch.compute_done.ev, rk.stream.get()), "cudaEventRecord");
             check_cuda(cudaStreamWaitEvent(xs, ch.compute_done.ev, 0), "cudaStreamWaitEvent");
-            check_cuda(cudaMemcpyAsync(ch.dev_page_ids.data(), sl.host_page_ids.data,
-                                       static_cast<size_t>(spec.page_count) * sizeof(uint32_t),
-                                       cudaMemcpyHostToDevice, xs),
-                       "cudaMemcpyAsync(page_ids)");
-            SglangOpsDeepSeekKvGatherV1 req{};
             for (int o = 0; o < SGLANG_OPS_DEEPSEEK_KV_OWNERS; ++o) {
                 req.global_ptrs[o] = rk.attn.owners[o].global.data();
                 req.key_ptrs[o] = rk.attn.owners[o].keys.data();
             }
-            req.d_page_ids = static_cast<const uint32_t*>(ch.dev_page_ids.data());
             req.flat_buf = ch.dev_flat.data();
-            req.num_pages = spec.page_count;
             req.page_capacity = static_cast<uint32_t>(rk.attn.page_capacity);
             check_cuda(ops.gather_kv_pages_256(&req, xs), "gather_kv_pages_256");
             check_cuda(cudaMemcpyAsync(sl.host_pages.data, ch.dev_flat.data(),
@@ -312,8 +303,9 @@ struct KvTransferImpl {
                 return set_err(err, kInv, "Invalid DeepSeek KV import page geometry or page ID");
             }
         }
-        std::memcpy(sl.host_page_ids.data, spec.page_ids,
-                    static_cast<size_t>(spec.page_count) * sizeof(uint32_t));
+        SglangOpsDeepSeekKvScatterV1 req{};
+        std::copy_n(spec.page_ids, spec.page_count, req.page_ids.ids);
+        req.num_pages = spec.page_count;
         SubmitResult res{};
         int32_t started = 0;
         try {
@@ -326,22 +318,15 @@ struct KvTransferImpl {
                 const std::scoped_lock enq_lock(ch.enqueue_mu);
                 const DeviceGuard guard(ch.dev);
                 cudaStream_t xs = ch.xfer_stream.get();
-                check_cuda(cudaMemcpyAsync(ch.dev_page_ids.data(), sl.host_page_ids.data,
-                                           static_cast<size_t>(spec.page_count) * sizeof(uint32_t),
-                                           cudaMemcpyHostToDevice, xs),
-                           "cudaMemcpyAsync(page_ids)");
                 check_cuda(cudaMemcpyAsync(ch.dev_flat.data(), sl.host_pages.data,
                                            static_cast<size_t>(spec.page_count) * kPageBytes,
                                            cudaMemcpyHostToDevice, xs),
                            "cudaMemcpyAsync(H2D)");
-                SglangOpsDeepSeekKvScatterV1 req{};
                 for (int o = 0; o < SGLANG_OPS_DEEPSEEK_KV_OWNERS; ++o) {
                     req.global_ptrs[o] = rk.attn.owners[o].global.data();
                     req.key_ptrs[o] = rk.attn.owners[o].keys.data();
                 }
-                req.d_page_ids = static_cast<const uint32_t*>(ch.dev_page_ids.data());
                 req.flat_buf = ch.dev_flat.data();
-                req.num_pages = spec.page_count;
                 req.page_capacity = static_cast<uint32_t>(rk.attn.page_capacity);
                 check_cuda(ops.scatter_kv_pages_256(&req, xs), "scatter_kv_pages_256");
                 check_cuda(cudaEventRecord(sl.xfer_done[ev_i].ev, xs),
@@ -557,7 +542,7 @@ size_t KvTransferPool::device_bytes() const noexcept {
     size_t total = 0;
     for (const auto& ch : impl_->channels)
         if (ch)
-            total += ch->dev_flat.size() + ch->dev_page_ids.size();
+            total += ch->dev_flat.size();
     return total;
 }
 int32_t Session::kv_staging_acquire(KvAcquireSpec spec, SglangModelKvStagingV2* out,

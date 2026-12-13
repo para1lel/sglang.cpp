@@ -2,6 +2,7 @@
 #include "sglang/abi/engine.h"
 #include "sglang/abi/model.h"
 #include "sglang/core/plugin_api.h"
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -213,6 +214,11 @@ struct SchedulerConfig {
     int32_t pp_size = 1;
     int32_t ep_size = 1;
     std::optional<std::string> lmcache_json;
+};
+
+struct DepPrefillRows {
+    std::size_t rank_count = 0;
+    std::array<std::uint64_t, SGLANG_MODEL_DEP_RANKS_V2> rows{};
 };
 
 struct DepRankMetrics {

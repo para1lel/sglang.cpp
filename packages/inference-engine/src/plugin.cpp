@@ -231,9 +231,6 @@ EnginePrompt build_prompt(const SglangEngineRequestV2& req, const SglangModelReq
     p.media = item.media;
     if (req.expanded_tokens != nullptr)
         p.expanded_tokens = req.expanded_tokens[idx];
-    p.data_parallel_rank = req.item_dp_ranks != nullptr ? req.item_dp_ranks[idx] : req.dp_rank_hint;
-    if (req.session_id.data != nullptr && req.session_id.size != 0)
-        p.session_id.assign(req.session_id.data, req.session_id.size);
     if (cbs != nullptr && cbs->item_abort_state != nullptr)
         p.abort_ctl = [fn = cbs->item_abort_state, c = cbs->ctx, idx](int32_t action) {
             return fn(c, SglangEngineAbortOpV2{idx, action});
@@ -278,7 +275,8 @@ int32_t api_submit(void* ctx, const SglangEngineRequestV2* request,
     try {
         if (request->health_probe != 0) {
             const auto t0 = Clock::now();
-            const bool ok = st.service->wait_for_generation(t0, t0 + 20s, is_cancelled);
+            const bool ok =
+                st.service->wait_for_generation(request->dp_rank_hint, t0, t0 + 20s, is_cancelled);
             rc = ok ? SGLANG_MODEL_V2_OK
                     : set_err(&local_err, SGLANG_MODEL_V2_ERROR, "Generation health probe failed");
         } else {
@@ -306,7 +304,7 @@ int32_t api_submit(void* ctx, const SglangEngineRequestV2* request,
             ecb.on_output = [&emitter](std::size_t idx, const EngineResult& r, bool fin) {
                 return emitter.deliver(idx, r, fin);
             };
-            const bool ok = st.service->run(request->slot, prompts, ecb);
+            const bool ok = st.service->run(request->slot, prompts, request->dp_rank_hint, ecb);
             rc = ok ? SGLANG_MODEL_V2_OK : SGLANG_MODEL_V2_CANCELLED;
         }
     } catch (...) {
@@ -398,8 +396,14 @@ int32_t api_query_json(void* ctx, const char* topic, SglangByteSinkV2 sink, void
             payload = format_state_json(st.service->runtime_state());
         else if (t == "metrics")
             payload = format_metrics_json(st.service->metrics());
-        else
+        else if (t == "dep_prefill") {
+            const auto state = st.service->runtime_state();
+            if (!state.ready)
+                return set_err(error, SGLANG_MODEL_V2_RETRY, "Engine is not ready");
+            payload = format_dep_prefill_json(state);
+        } else {
             return set_err(error, SGLANG_MODEL_V2_INVALID, "Unknown engine query topic");
+        }
         return sink(sink_ctx, {payload.data(), payload.size()}) == 0
                    ? SGLANG_MODEL_V2_OK
                    : set_err(error, SGLANG_MODEL_V2_CANCELLED, "Engine query sink failed");

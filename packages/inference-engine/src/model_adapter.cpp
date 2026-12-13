@@ -458,6 +458,16 @@ std::string format_state_json(const EngineRuntimeState& st) {
       << R"(,"failure_message":)" << fm << '}';
     return o.str();
 }
+std::string format_dep_prefill_json(const EngineRuntimeState& st) {
+    std::string out = "[";
+    for (int r = 0; r < st.dep_rank_count; ++r) {
+        if (r != 0)
+            out += ',';
+        out += std::to_string(st.dep_pending_prefill_rows[r]);
+    }
+    out += ']';
+    return out;
+}
 std::string format_metrics_json(const EngineMetrics& m) {
     std::ostringstream o;
     o << R"({"cache":)";

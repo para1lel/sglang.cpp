@@ -5,14 +5,11 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 namespace sglang::kvcache_lmcache {
 namespace {
-struct PluginInstance {
-    std::unique_ptr<LmcacheService> service;
-};
-
 int32_t set_error(SglangErrorV1* err, int32_t code, std::string_view msg) noexcept {
     if (err != nullptr) {
         const size_t n = std::min(msg.size(), sizeof(err->message) - 1);
@@ -36,7 +33,7 @@ int32_t from_exception(SglangErrorV1* err) noexcept {
 }
 
 LmcacheService* service_of(void* ctx) noexcept {
-    return ctx == nullptr ? nullptr : static_cast<PluginInstance*>(ctx)->service.get();
+    return static_cast<LmcacheService*>(ctx);
 }
 
 int32_t api_info(void* ctx, SglangKvCacheInfoV1* out) {
@@ -177,13 +174,7 @@ int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void*
         return set_error(error, SGLANG_KVCACHE_INVALID, "Missing instance output pointer");
     *instance = nullptr;
     try {
-        auto cfg = parse_lmcache_config(args);
-        auto inst = std::make_unique<PluginInstance>();
-        inst->service = std::make_unique<LmcacheService>(std::move(cfg));
-        std::string err;
-        if (!inst->service->start(err))
-            return set_error(error, SGLANG_KVCACHE_ERROR, err);
-        *instance = inst.release();
+        *instance = std::make_unique<LmcacheService>(parse_lmcache_config(args)).release();
         return 0;
     } catch (...) {
         return from_exception(error);
@@ -194,8 +185,12 @@ int plugin_activate(void* instance, SglangErrorV1* error) {
     auto* svc = service_of(instance);
     if (svc == nullptr)
         return set_error(error, SGLANG_KVCACHE_INVALID, "Missing kvcache-lmcache instance");
-    svc->activate();
-    return 0;
+    try {
+        std::string err;
+        return svc->activate(err) ? 0 : set_error(error, SGLANG_KVCACHE_ERROR, err);
+    } catch (...) {
+        return from_exception(error);
+    }
 }
 
 int plugin_quiesce(void* instance, SglangErrorV1* error) {
@@ -209,12 +204,7 @@ int plugin_quiesce(void* instance, SglangErrorV1* error) {
 int plugin_stop(void* instance, SglangErrorV1* error) {
     if (error != nullptr)
         error->message[0] = '\0';
-    if (instance != nullptr) {
-        auto* inst = static_cast<PluginInstance*>(instance);
-        if (inst->service)
-            inst->service->stop();
-        delete inst;
-    }
+    delete service_of(instance);
     return 0;
 }
 
@@ -224,9 +214,7 @@ int plugin_ready(void* instance) {
         return 0;
     SglangKvCacheInfoV1 info{};
     svc->info(&info);
-    if (info.enabled == 0)
-        return 1;
-    return svc->ready() ? 1 : 0;
+    return info.enabled == 0 || info.ready != 0 ? 1 : 0;
 }
 
 int plugin_get_capability(void* instance, const char* name, SglangCapabilityV1* capability,

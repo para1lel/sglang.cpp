@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from typing import Any
-from urllib.parse import quote, urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
+from uuid import uuid4
 
 import pytest
+from live_http import HTTP_OK, ApiClient
+
+if TYPE_CHECKING:
+    from live_http import HttpResponse
 
 ENV_BASE_URL = "SGLANG_TEST_BASE_URL"
 ENV_MODEL = "SGLANG_TEST_MODEL"
@@ -20,7 +23,6 @@ ENV_TIMEOUT = "SGLANG_TEST_TIMEOUT"
 ENV_PROFILE = "SGLANG_TEST_PROFILE"
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
-HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
 HTTP_CONFLICT = 409
@@ -47,115 +49,6 @@ WEATHER_TOOL: dict[str, Any] = {
         },
     },
 }
-
-
-@dataclass(frozen=True)
-class HttpResponse:
-    status: int
-    headers: dict[str, str]
-    body: str
-
-    def json(self) -> dict[str, Any]:
-        parsed = json.loads(self.body)
-        assert isinstance(parsed, dict)
-        return parsed
-
-    def json_value(self) -> object:
-        return json.loads(self.body)
-
-
-@dataclass(frozen=True)
-class SseEvent:
-    event: str | None
-    data: str
-
-
-class ApiClient:
-    def __init__(self, base_url: str, timeout: float) -> None:
-        parsed = urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError(f"Unsupported {ENV_BASE_URL}: {base_url!r}")
-        self._scheme = parsed.scheme
-        self._host = parsed.hostname
-        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        self._base_path = parsed.path.rstrip("/")
-        self._timeout = timeout
-
-    def _connect(self) -> http.client.HTTPConnection:
-        cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
-        return cls(self._host, self._port, timeout=self._timeout)
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        raw_body: str | None = None,
-    ) -> HttpResponse:
-        headers: dict[str, str] = {}
-        body: bytes | None = None
-        if raw_body is not None:
-            body = raw_body.encode("utf-8")
-        elif payload is not None:
-            body = json.dumps(payload).encode("utf-8")
-        if body is not None:
-            headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
-        conn = self._connect()
-        try:
-            conn.request(method, f"{self._base_path}{path}", body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8", errors="replace")
-            return HttpResponse(resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw)
-        finally:
-            conn.close()
-
-    def ok_json(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        resp = self.request(method, path, payload=payload)
-        assert resp.status == HTTP_OK, resp.body
-        return resp.json()
-
-    def stream_sse(self, method: str, path: str, payload: dict[str, Any]) -> list[SseEvent]:
-        body = json.dumps(payload).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Content-Length": str(len(body)),
-            "Accept": "text/event-stream",
-        }
-        conn = self._connect()
-        try:
-            conn.request(method, f"{self._base_path}{path}", body=body, headers=headers)
-            resp = conn.getresponse()
-            assert resp.status == HTTP_OK, resp.read().decode("utf-8", errors="replace")
-            return _read_sse_events(resp)
-        finally:
-            conn.close()
-
-
-def _read_sse_events(resp: http.client.HTTPResponse) -> list[SseEvent]:
-    events: list[SseEvent] = []
-    event_name: str | None = None
-    data_lines: list[str] = []
-    while raw_line := resp.readline():
-        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-        if not line:
-            if data_lines:
-                events.append(SseEvent(event_name, "\n".join(data_lines)))
-                event_name = None
-                data_lines = []
-            continue
-        if line.startswith("event:"):
-            event_name = line[6:].strip()
-        elif line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
-    if data_lines:
-        events.append(SseEvent(event_name, "\n".join(data_lines)))
-    return events
 
 
 def _assert_json_client_error(resp: HttpResponse) -> None:
@@ -251,23 +144,22 @@ def _synthetic_tool_call_text(parser: str) -> str:
     return "No tool call required."
 
 
-@pytest.fixture(scope="session")
-def base_url() -> str:
+def live_client() -> ApiClient:
     url = os.environ.get(ENV_BASE_URL, "").strip().rstrip("/")
     if not url:
         pytest.skip(f"{ENV_BASE_URL} is not set")
-    return url
-
-
-@pytest.fixture(scope="session")
-def client(base_url: str) -> ApiClient:
     timeout_raw = os.environ.get(ENV_TIMEOUT, "").strip()
-    return ApiClient(base_url, float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT_SECONDS)
+    return ApiClient(url, float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT_SECONDS)
 
 
 @pytest.fixture(scope="session")
+def client() -> ApiClient:
+    return live_client()
+
+
+@pytest.fixture(scope="session", autouse=True)
 def server_info(client: ApiClient) -> dict[str, Any]:
-    return client.ok_json("GET", "/server_info")
+    return client.native_info()
 
 
 @pytest.fixture(scope="session")
@@ -421,6 +313,7 @@ def test_openai_chat_completions_sync_and_stream(client: ApiClient, model_id: st
 
 
 def test_openai_chat_deterministic_greedy(client: ApiClient, model_id: str) -> None:
+    client = client.conversation()
     payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": "What is 2 + 2? Answer with just the number."}],
@@ -443,6 +336,7 @@ def test_openai_chat_deterministic_greedy(client: ApiClient, model_id: str) -> N
 
 
 def test_openai_chat_multiturn_context_retention(client: ApiClient, model_id: str) -> None:
+    client = client.conversation()
     code = f"ORBIT-{time.time_ns() % 100000:05d}"
     turn1_messages = [
         {"role": "user", "content": f"Remember the project tag {code}. Reply with: stored."}
@@ -549,7 +443,34 @@ def test_openai_chat_tool_calling_and_reasoning(
         assert isinstance(json.loads(first_call["function"]["arguments"]), dict)
 
 
-def test_openai_responses_lifecycle(client: ApiClient, model_id: str) -> None:
+def _assert_response_id_conflict(client: ApiClient, model_id: str, resp_id: str) -> None:
+    events = client.stream_sse(
+        "POST",
+        "/v1/responses",
+        {
+            "model": model_id,
+            "input": "Count to five.",
+            "max_output_tokens": 6,
+            "request_id": resp_id,
+            "store": True,
+            "stream": True,
+        },
+    )
+    frames = [json.loads(event.data) for event in events]
+    assert [frame["sequence_number"] for frame in frames] == list(range(len(frames)))
+    types = [frame["type"] for frame in frames]
+    assert types[:2] == ["response.created", "response.in_progress"]
+    assert types[-1] == "response.failed"
+    assert {"response.failed", "response.completed", "response.incomplete"}.isdisjoint(types[:-1])
+    failed = frames[-1]["response"]
+    assert failed["id"] == resp_id
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "response_id_conflict"
+
+
+def test_openai_responses_lifecycle(
+    client: ApiClient, model_id: str, server_info: dict[str, Any]
+) -> None:
     created = client.ok_json(
         "POST",
         "/v1/responses",
@@ -573,6 +494,9 @@ def test_openai_responses_lifecycle(client: ApiClient, model_id: str) -> None:
     get_resp = client.request("GET", f"/v1/responses/{encoded_id}")
     if get_resp.status == HTTP_OK:
         assert get_resp.json()["id"] == resp_id
+        if server_info.get("frontend") == "cpp":
+            _assert_response_id_conflict(client, model_id, resp_id)
+            assert client.ok_json("GET", f"/v1/responses/{encoded_id}") == get_resp.json()
     else:
         _assert_json_client_error(get_resp)
 
@@ -662,6 +586,30 @@ def test_native_generate_post_put_and_stream(client: ApiClient) -> None:
     frames = [json.loads(ev.data) for ev in events[:-1]]
     assert frames
     assert all("text" in frame and "meta_info" in frame for frame in frames)
+
+
+def test_native_rid_batch_rollback(client: ApiClient, server_info: dict[str, Any]) -> None:
+    backend = client.backend(0, server_info["dp_size"])
+    payload = {
+        "input_ids": [[101], [102, 103], [104]],
+        "sampling_params": {"max_new_tokens": 1, "ignore_eos": True},
+    }
+    ids = [str(uuid4()) for _ in payload["input_ids"]]
+    for invalid in (ids[0], ""):
+        rejected = backend.request(
+            "POST", "/generate", payload={**payload, "rid": [*ids[:-1], invalid]}
+        )
+        assert rejected.status == HTTP_BAD_REQUEST, rejected.body
+        assert "rid" in rejected.json()["error"]
+        retry = backend.request("POST", "/generate", payload={**payload, "rid": ids})
+        assert retry.status == HTTP_OK, retry.body
+        items = retry.json_value()
+        assert isinstance(items, list)
+        for index, (item, rid) in enumerate(zip(items, ids, strict=True)):
+            assert item["index"] == index
+            assert item["meta_info"]["id"] == rid
+            assert item["meta_info"]["finish_reason"]["type"] == "length"
+            assert len(item["output_ids"]) == 1
 
 
 def test_native_abort_sessions_and_cache_controls(
@@ -837,7 +785,37 @@ def test_separate_reasoning_and_parse_function_call(
         assert parsed_args["city"] == "Paris"
 
 
-def test_ollama_compatibility_endpoints(client: ApiClient, model_id: str) -> None:
+def _assert_ollama_last_token(client: ApiClient, model_id: str, path: str) -> None:
+    session = client.conversation()
+    payload: dict[str, Any] = {"model": model_id, "options": {"num_predict": 1, "temperature": 0}}
+    chat = path == "/api/chat"
+    if chat:
+        payload["messages"] = [{"role": "user", "content": "Reply with the number 4."}]
+    else:
+        payload["prompt"] = "The capital of France is"
+
+    def text(frame: dict[str, Any]) -> str:
+        return frame["message"]["content"] if chat else frame["response"]
+
+    sync = session.ok_json("POST", path, {**payload, "stream": False})
+    assert sync["eval_count"] == 1
+    if not chat:
+        assert text(sync)
+    stream = session.request("POST", path, payload={**payload, "stream": True})
+    assert stream.status == HTTP_OK, stream.body
+    assert stream.headers["content-type"].startswith("application/x-ndjson")
+    assert stream.body.endswith("\n")
+    frames = [json.loads(line) for line in stream.body.splitlines()]
+    assert frames[-1]["done"] is True
+    assert all(frame["done"] is False for frame in frames[:-1])
+    assert "".join(map(text, frames)) == text(sync)
+
+
+def test_ollama_compatibility_endpoints(
+    client: ApiClient,
+    model_id: str,
+    server_info: dict[str, Any],
+) -> None:
     root = client.request("GET", "/")
     assert root.status == HTTP_OK, root.body
     assert "running" in root.body.lower()
@@ -874,6 +852,9 @@ def test_ollama_compatibility_endpoints(client: ApiClient, model_id: str) -> Non
     assert chat["done"] is True
     assert chat["message"]["role"] == "assistant"
     assert chat["prompt_eval_count"] > 0
+    if server_info.get("frontend") == "cpp":
+        for path in ("/api/generate", "/api/chat"):
+            _assert_ollama_last_token(client, model_id, path)
 
 
 def test_prefix_cache_reuses_long_shared_prefix(
@@ -883,6 +864,7 @@ def test_prefix_cache_reuses_long_shared_prefix(
 ) -> None:
     if not server_info.get("resident_prefix_cache"):
         pytest.skip("resident_prefix_cache is disabled on this server")
+    client = client.conversation()
     nonce = time.time_ns()
     needle = f"NEEDLE-{nonce % 1000000:06d}"
     half = LONG_PREFIX_REPEATS // 2

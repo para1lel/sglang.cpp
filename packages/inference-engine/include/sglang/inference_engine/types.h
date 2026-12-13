@@ -95,8 +95,6 @@ struct EnginePrompt {
     const SglangConstraintHandleV2* constraint = nullptr;
     const SglangModelMediaV2* media = nullptr;
     std::size_t expanded_tokens = 0;
-    int data_parallel_rank = -1;
-    std::string session_id;
     std::function<int32_t(int32_t)> abort_ctl;
     std::size_t prompt_tokens() const noexcept;
 };
@@ -223,6 +221,8 @@ struct EngineRuntimeState {
     int running_requests = 0;
     std::uint64_t generation_tokens = 0;
     std::string failure_message;
+    int dep_rank_count = 0;
+    std::array<int, SGLANG_MODEL_DEP_RANKS_V2> dep_pending_prefill_rows{};
 };
 struct EngineProfileStep {
     std::uint64_t elapsed_ns = 0;

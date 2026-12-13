@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/target_state.h"
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 namespace sglang::deepseek_v41 {
@@ -45,20 +46,43 @@ CommitLayout commit_layout(i32 bkt) noexcept {
     const sz o3 = o2 + align16(as<sz>(ts) * sizeof(i32));
     return {o0, o1, o2, o3, o3 + align16(as<sz>(ts) * sizeof(int64_t)), ts};
 }
-std::shared_ptr<std::remove_pointer_t<cudaGraphExec_t>>
-capture_tp_attn_commit(const std::array<std::unique_ptr<TargetRankState>, kRanks>& ranks, i32 bkt,
-                       CommitLayout lay) {
+using TargetRanks = std::array<std::unique_ptr<TargetRankState>, kRanks>;
+template <class F> std::shared_ptr<CUgraphExec_st> capture_ranks(const TargetRanks& ranks, F body) {
     const auto& r0 = *ranks[0];
-    const DeviceGuard g0(r0.dev);
-    if (cudaStreamBeginCapture(r0.stream.get(), cudaStreamCaptureModeThreadLocal) != cudaSuccess)
-        return {};
-    std::exception_ptr fail;
-    try {
-        ck(cudaEventRecord(r0.ev_fork, r0.stream.get()));
-        for (int r = 1; r < kRanks; ++r) {
-            const DeviceGuard gr(ranks[r]->dev);
-            ck(cudaStreamWaitEvent(ranks[r]->stream.get(), r0.ev_fork, 0));
+    return detail::capture_tp_exec(r0.dev, r0.stream.get(), [&] {
+        int forked = 1;
+        std::exception_ptr fail;
+        try {
+            ck(cudaEventRecord(r0.ev_fork, r0.stream.get()));
+            for (; forked < kRanks; ++forked) {
+                const auto& r = *ranks[forked];
+                const DeviceGuard gr(r.dev);
+                ck(cudaStreamWaitEvent(r.stream.get(), r0.ev_fork, 0));
+            }
+            body();
+        } catch (...) {
+            fail = std::current_exception();
+            for (int r = 0; r < forked; ++r)
+                ranks[r]->join_engram();
         }
+        for (int r = 1; r < forked; ++r) {
+            try {
+                const DeviceGuard gr(ranks[r]->dev);
+                ck(cudaEventRecord(ranks[r]->ev_join, ranks[r]->stream.get()));
+                const DeviceGuard g0(r0.dev);
+                ck(cudaStreamWaitEvent(r0.stream.get(), ranks[r]->ev_join, 0));
+            } catch (...) {
+                if (!fail)
+                    fail = std::current_exception();
+            }
+        }
+        if (fail)
+            std::rethrow_exception(fail);
+    });
+}
+std::shared_ptr<CUgraphExec_st> capture_tp_attn_commit(const TargetRanks& ranks, i32 bkt,
+                                                       CommitLayout lay) {
+    return capture_ranks(ranks, [&] {
         for (int r = 0; r < kRanks; ++r) {
             const auto& sr = *ranks[r];
             const DeviceGuard gr(sr.dev);
@@ -79,35 +103,7 @@ capture_tp_attn_commit(const std::array<std::unique_ptr<TargetRankState>, kRanks
                                        sr.attn.owners[o].saved_gates.data(), lay.ts_cap,
                                        head_width * 4, s));
         }
-        for (int r = 1; r < kRanks; ++r) {
-            const DeviceGuard gr(ranks[r]->dev);
-            ck(cudaEventRecord(ranks[r]->ev_join, ranks[r]->stream.get()));
-            const DeviceGuard g0j(r0.dev);
-            ck(cudaStreamWaitEvent(r0.stream.get(), ranks[r]->ev_join, 0));
-        }
-    } catch (...) {
-        fail = std::current_exception();
-    }
-    cudaGraph_t graph = nullptr;
-    const auto end = cudaStreamEndCapture(r0.stream.get(), &graph);
-    if (fail) {
-        if (graph != nullptr)
-            static_cast<void>(cudaGraphDestroy(graph));
-        std::rethrow_exception(fail);
-    }
-    if (end != cudaSuccess)
-        return {};
-    cudaGraphExec_t raw = nullptr;
-    const auto inst = cudaGraphInstantiateWithFlags(&raw, graph, 0);
-    ck(cudaGraphDestroy(graph));
-    if (inst != cudaSuccess)
-        return {};
-    return {raw, [d = r0.dev](cudaGraphExec_t e) {
-                int prev = -1;
-                if (cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(d) == cudaSuccess)
-                    static_cast<void>(cudaGraphExecDestroy(e)),
-                        static_cast<void>(cudaSetDevice(prev));
-            }};
+    });
 }
 struct TpCommitHost {
     std::array<i32, 384> ws{};
@@ -231,28 +227,16 @@ bool TargetState::try_tp_ar_attn_prep(i32 l, i32 n, const SglangGpuCaptureV2* ca
 }
 void TargetState::enqueue_tp_body(i32 n, bool ret, const SglangGpuCaptureV2* cap) const {
     const auto& r0 = *ranks[0];
-    ck(cudaEventRecord(r0.ev_fork, r0.stream.get()));
-    for (int r = 1; r < kRanks; ++r) {
-        const DeviceGuard gr(ranks[r]->dev);
-        ck(cudaStreamWaitEvent(ranks[r]->stream.get(), r0.ev_fork, 0));
-    }
-    for (int r = 0; r < kRanks; ++r) {
-        const DeviceGuard gr(ranks[r]->dev);
-        ranks[r]->embed_tokens(n, {});
+    for (const auto& r : ranks) {
+        const DeviceGuard gr(r->dev);
+        r->prefetch_engram(n);
+        r->embed_tokens(n, {});
     }
     bool pending_ffn_ar = false;
     for (i32 l = 0; l < kLayers; ++l) {
         if (l == 1 || l == 14)
-            for (int r = 0; r < kRanks; ++r)
-                engram->apply_rank_p2p(l,
-                                       {
-                                           ranks[r]->work.hist_ptr(),
-                                           ranks[r]->work.res.data(),
-                                           n,
-                                           ranks[r]->stream.get(),
-                                           nullptr,
-                                       },
-                                       r);
+            for (const auto& r : ranks)
+                r->apply_engram(l, nullptr, n);
         if (pending_ffn_ar) {
             if (!try_tp_ar_attn_prep(l, n, cap))
                 throw std::logic_error("Deferred fused AR+mHC attention unavailable");
@@ -297,57 +281,22 @@ void TargetState::enqueue_tp_body(i32 n, bool ret, const SglangGpuCaptureV2* cap
             }
         }
     }
-    for (int r = 1; r < kRanks; ++r) {
-        const DeviceGuard gr(ranks[r]->dev);
-        ck(cudaEventRecord(ranks[r]->ev_join, ranks[r]->stream.get()));
-        const DeviceGuard g0(r0.dev);
-        ck(cudaStreamWaitEvent(r0.stream.get(), ranks[r]->ev_join, 0));
-    }
 }
 TpGraphExec TargetState::capture_tp_full(i32 n, bool ret) const {
     for (int r = 0; r < kRanks; ++r)
         for (i32 l = 0; l < kLayers; ++l)
             mega_ffn->prepare_capture(l, r, ranks[r]->make_ffn(l, n));
-    const auto& r0 = *ranks[0];
     CaptureCounter cnt{};
     const SglangGpuCaptureV2 cap{n, &cnt, &record_ar_cb};
-    const DeviceGuard g0(r0.dev);
-    if (cudaStreamBeginCapture(r0.stream.get(), cudaStreamCaptureModeThreadLocal) != cudaSuccess)
-        return {};
-    std::exception_ptr fail;
-    try {
-        enqueue_tp_body(n, ret, &cap);
-    } catch (...) {
-        fail = std::current_exception();
-    }
-    cudaGraph_t graph = nullptr;
-    const auto end = cudaStreamEndCapture(r0.stream.get(), &graph);
-    if (fail) {
-        if (graph != nullptr)
-            static_cast<void>(cudaGraphDestroy(graph));
-        std::rethrow_exception(fail);
-    }
-    if (end != cudaSuccess)
-        return {};
-    cudaGraphExec_t raw = nullptr;
-    const auto inst = cudaGraphInstantiateWithFlags(&raw, graph, 0);
-    ck(cudaGraphDestroy(graph));
-    if (inst != cudaSuccess)
-        return {};
-    std::shared_ptr<std::remove_pointer_t<cudaGraphExec_t>> exec{
-        raw, [d = r0.dev](cudaGraphExec_t e) {
-            int prev = -1;
-            if (cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(d) == cudaSuccess)
-                static_cast<void>(cudaGraphExecDestroy(e)), static_cast<void>(cudaSetDevice(prev));
-        }};
+    auto exec = capture_ranks(ranks, [&] { enqueue_tp_body(n, ret, &cap); });
     return {std::move(exec), cnt.total, cnt.twoshot};
 }
 void TargetState::prepare_tp_graphs(i32 max_rows, bool capture, bool ret_verify) {
+    synchronize();
     tp_graphs.clear(), tp_commit_graphs.clear();
     for (auto& r : ranks) {
         const DeviceGuard g(r->dev);
-        r->stream.synchronize(), r->ret_verify = ret_verify, r->gcap = max_rows,
-                                 r->gstorage.reset();
+        r->ret_verify = ret_verify, r->gcap = max_rows, r->gstorage.reset();
         if (max_rows > 0)
             r->attn.reserve_retained_decode(max_rows);
     }

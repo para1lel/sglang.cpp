@@ -25,7 +25,6 @@ constexpr uint32_t kOff5 = kOff4 + kKeys2U4;
 constexpr uint32_t kOff6 = kOff5 + kGlobal1U4;
 constexpr uint32_t kPageU4 = kOff6 + kKeys1U4;
 constexpr uint32_t kMaxCtasPerPage = (kPageU4 + kBlockThreads - 1U) / kBlockThreads;
-constexpr uint32_t kMaxGridPages = 2147483647U;
 static_assert(kGlobal2Bytes == 36864U && kKeys2Bytes == 8704U);
 static_assert(kGlobal1Bytes == 73728U && kKeys1Bytes == 17408U);
 static_assert(kOff0 * 16U == 36864U && kOff1 * 16U == 45568U);
@@ -77,10 +76,11 @@ template <class Ptrs> __device__ auto locate_kv_ptr(const Ptrs& ptrs, KvSliceInd
         return ptrs.s6 + (pos.pg * kGlobal1U4) + (pos.idx - kOff5);
     return ptrs.s7 + (pos.pg * kKeys1U4) + (pos.idx - kOff6);
 }
-__global__ void gather_kv_pages_256_k(KvGatherPtrs src, const uint32_t* __restrict__ d_page_ids,
+__global__ void gather_kv_pages_256_k(KvGatherPtrs src,
+                                      __grid_constant__ const SglangOpsDeepSeekKvPageIds page_ids,
                                       uint32_t page_capacity, uint4* __restrict__ flat_buf) {
     const uint32_t page_slot = blockIdx.x;
-    const uint32_t pg = d_page_ids[page_slot];
+    const uint32_t pg = page_ids.ids[page_slot];
     if (pg >= page_capacity)
         return;
     const auto pg64 = static_cast<uint64_t>(pg);
@@ -91,10 +91,11 @@ __global__ void gather_kv_pages_256_k(KvGatherPtrs src, const uint32_t* __restri
     for (uint32_t idx = start; idx < kPageU4; idx += stride)
         dst[idx] = *locate_kv_ptr(src, {idx, pg64});
 }
-__global__ void scatter_kv_pages_256_k(KvScatterPtrs dst, const uint32_t* __restrict__ d_page_ids,
+__global__ void scatter_kv_pages_256_k(KvScatterPtrs dst,
+                                       __grid_constant__ const SglangOpsDeepSeekKvPageIds page_ids,
                                        uint32_t page_capacity, const uint4* __restrict__ flat_buf) {
     const uint32_t page_slot = blockIdx.x;
-    const uint32_t pg = d_page_ids[page_slot];
+    const uint32_t pg = page_ids.ids[page_slot];
     if (pg >= page_capacity)
         return;
     const auto pg64 = static_cast<uint64_t>(pg);
@@ -108,12 +109,7 @@ __global__ void scatter_kv_pages_256_k(KvScatterPtrs dst, const uint32_t* __rest
 bool aligned_16(const void* p) noexcept {
     return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15U) == 0U;
 }
-bool aligned_4(const void* p) noexcept {
-    return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 3U) == 0U;
-}
 uint32_t ctas_per_page(uint32_t num_pages) noexcept {
-    if (num_pages >= kTargetCtas)
-        return 1U;
     const uint32_t want = (kTargetCtas + num_pages - 1U) / num_pages;
     return want > kMaxCtasPerPage ? kMaxCtasPerPage : want;
 }
@@ -123,7 +119,7 @@ cudaError_t gather_kv_pages_256(const SglangOpsDeepSeekKvGatherV1* req, cudaStre
         return cudaErrorInvalidValue;
     if (req->num_pages == 0U)
         return cudaSuccess;
-    if (req->page_capacity == 0U || req->num_pages > kMaxGridPages || !aligned_4(req->d_page_ids) ||
+    if (req->page_capacity == 0U || req->num_pages > SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES ||
         !aligned_16(req->flat_buf))
         return cudaErrorInvalidValue;
     for (int i = 0; i < SGLANG_OPS_DEEPSEEK_KV_OWNERS; ++i)
@@ -136,7 +132,7 @@ cudaError_t gather_kv_pages_256(const SglangOpsDeepSeekKvGatherV1* req, cudaStre
         static_cast<const uint4*>(req->global_ptrs[3]), static_cast<const uint4*>(req->key_ptrs[3]),
     };
     const dim3 grid(req->num_pages, ctas_per_page(req->num_pages));
-    gather_kv_pages_256_k<<<grid, kBlockThreads, 0, s>>>(ptrs, req->d_page_ids, req->page_capacity,
+    gather_kv_pages_256_k<<<grid, kBlockThreads, 0, s>>>(ptrs, req->page_ids, req->page_capacity,
                                                          static_cast<uint4*>(req->flat_buf));
     return cudaGetLastError();
 }
@@ -145,7 +141,7 @@ cudaError_t scatter_kv_pages_256(const SglangOpsDeepSeekKvScatterV1* req, cudaSt
         return cudaErrorInvalidValue;
     if (req->num_pages == 0U)
         return cudaSuccess;
-    if (req->page_capacity == 0U || req->num_pages > kMaxGridPages || !aligned_4(req->d_page_ids) ||
+    if (req->page_capacity == 0U || req->num_pages > SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES ||
         !aligned_16(req->flat_buf))
         return cudaErrorInvalidValue;
     for (int i = 0; i < SGLANG_OPS_DEEPSEEK_KV_OWNERS; ++i)
@@ -158,7 +154,7 @@ cudaError_t scatter_kv_pages_256(const SglangOpsDeepSeekKvScatterV1* req, cudaSt
         static_cast<uint4*>(req->global_ptrs[3]), static_cast<uint4*>(req->key_ptrs[3]),
     };
     const dim3 grid(req->num_pages, ctas_per_page(req->num_pages));
-    scatter_kv_pages_256_k<<<grid, kBlockThreads, 0, s>>>(ptrs, req->d_page_ids, req->page_capacity,
+    scatter_kv_pages_256_k<<<grid, kBlockThreads, 0, s>>>(ptrs, req->page_ids, req->page_capacity,
                                                           static_cast<const uint4*>(req->flat_buf));
     return cudaGetLastError();
 }

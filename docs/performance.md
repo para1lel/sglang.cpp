@@ -6,16 +6,27 @@ Evaluate each model and placement with its pinned AgentX workload. Match checkpo
 
 | Model | Formal local comparison | Runbook |
 | --- | --- | --- |
-| DeepSeek-V4.1-Flash | 1,048,576 ctx, full WEKA trace, TP1/DP4/EP4 on 4 B200s, 64 lanes, 3,600 s dispatch + 30 s drain | [DeepSeek AgentX](deepseek-v41-agentx.md) |
+| DeepSeek-V4.1-Flash | 1,048,576 ctx, full WEKA trace, TP1/DP4/EP4 on 4 B200s, 64 standard or 128 Engram lanes, 3,600 s dispatch + 30 s drain | [DeepSeek AgentX](deepseek-v41-agentx.md) · [Formal DEP4 result](deepseek-v41-agentx.md#formal-dep4-result) |
 | Qwen3.8-27B-FP8 | 262,144 ctx, 256k WEKA trace, TP1 or TP2 on B200, 8 lanes/GPU, 1,800 s dispatch + 30 s drain | [Qwen AgentX 256k](../packages/model-qwen/docs/agentx-256k.md) |
 
 Report P90 normalized interactivity, input and output tokens/s per physical chip, actual and theoretical KV hit rates, request coverage, and phase boundaries. Missing baselines, failed correctness checks, or changed workloads leave performance claims open.
 
 ## Short AgentX plugin comparisons
 
-Use matched short replays to screen candidates while holding scheduler settings, TP, draft depth, cache capacity, GPU UUIDs, rank order, and CPU sets constant. Verify effective settings in `GET /server_info`, capacity in `GET /metrics`, and a single active epoch in `GET /_runtime` before and after replay. Start with empty resident pools (send idle `POST /reset_prefix_cache` with `{}` and require `200 {"success":true}` after probes).
+Match scheduler settings, TP, draft depth, cache capacity, GPU UUIDs, rank order and CPU sets across short replays. Before and after replay, check `GET /server_info` settings, `GET /metrics` capacity and a single active epoch in `GET /_runtime`. After probes, send `POST /reset_prefix_cache` with `{}` while idle. Require `200 {"reset":true}` and confirm the cache epoch change.
 
-Copy `benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock}` into an ignored directory under `artifacts/` (symlinking `benchmarks/agentx/.pixi` for offline `pixi run --no-config --locked` reuse, and copying `deepseek-v41.sh`, `capture-deepseek-v41-memory.py`, and `score.py` for DeepSeek modes; use `deepseek-v41-screen` directly for standard 1,200 s DeepSeek screens), set an identical shorter `--benchmark-duration` across arms (adding `--unsafe-override` below 900 s, which sets `submission_valid=false`), and keep trace, tokenizer, seed, warmup, and drain fixed:
+For native DeepSeek DEP4, use the [gateway runbook](deepseek-v41-agentx.md#native-dep4-gateway). Set `AGENTX_SERVER_LOG` to the matching launch log. Use its `server_ready` URL. Before replay, `capture-deepseek-v41-memory.py` checks the live commands, executable hashes, EPP mutual TLS settings, admin socket and eight loopback listeners. It verifies each child’s parent, process group and [CPU allocation](deepseek-v41-agentx.md#host-setup-launch-and-replay), including thread affinity and `cpu_sharing` fallback reasons. It rejects backend URLs, incorrect port owners and extra Envoy or EPP listeners. The native process may own unrelated sockets outside the reserved range.
+
+Leave `AGENTX_CONCURRENCY` and `AGENTX_SCREEN_SECONDS` unset. Use `--chips 4` and the matching `--concurrency` in `score.py`.
+
+| DEP4 comparison | Lanes | 1,200 s mode (`--screen`) | 3,600 s mode (`--require-valid`) |
+| --- | ---: | --- | --- |
+| Standard | 64 | `deepseek-v41-screen` | `deepseek-v41` |
+| Engram with both LMCache tiers | 128 | `deepseek-v41-c128-screen` | `deepseek-v41-c128` |
+
+Review diagnostic results before formal qualification. A screen is ineligible for submission. Follow the [DEP4 client commands](deepseek-v41-agentx.md#host-setup-launch-and-replay) for this topology. The numeric TP example below applies to other comparisons.
+
+Copy `benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock}` into an ignored directory under `artifacts/`. Symlink `benchmarks/agentx/.pixi` for offline `pixi run --no-config --locked` reuse. For DeepSeek copies, include `deepseek-v41.sh`, `capture-deepseek-v41-memory.py`, `scrape_metrics.py` and `score.py`. Use `deepseek-v41-screen` directly for standard 1,200 s DeepSeek screens. Match `--benchmark-duration`, trace, tokenizer, seed, warmup and drain across arms. Below 900 s add `--unsafe-override`, which sets `submission_valid=false`.
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash "$CLIENT_DIR/run-agentx.sh" \
@@ -24,11 +35,17 @@ python3 benchmarks/agentx/score.py "$RUN_DIR" --chips "$TP" \
     --manifest "$RUN_DIR/dataset-manifest.json"
 ```
 
-Compare matched finalized turns to attribute cache-reuse changes, inspect exclusions, and label short runs as diagnostics.
+Compare matched finalized turns and inspect exclusions. Report warmup failures, profiling errors and drain cancellations separately. Record external GPU activity and CPU overlap by phase.
+
+## DEP4 latency diagnostic
+
+Match DEP4 turns by conversation, turn, source trace and cached and output token counts. Report uncached token ranges, boundary conventions and cohort sizes. Record per-rank assignments, P90 and P99 TTFT and ITL, maximum TTFT and counts above 5, 10 and 20 s. Separate turns overlapping earlier acknowledged same-rank requests awaiting first content. These timestamps cannot establish wave order, remaining work or [bypass debt](lessons.md#l025--fitting-prefill-chunks-bypassed-the-fairness-limit).
+
+Verify all 48 [checkpoint](deepseek-v41-agentx.md#frozen-inputs) shards against their SHA-256 digests. The weight version is `bbee5c9d4a2a8536a77a7060d0c8b25d1f0ce089f7acd609e8edd56bd8b597ba`. A different checkpoint path can change the AIPerf cache key.
 
 ## Streaming diagnostics
 
-Capture submission, headers, frames, terminal usage, and EOF on one monotonic clock, excluding keepalive comments and empty events.
+Capture submission, headers, frames, terminal usage and EOF on one monotonic clock. Exclude keepalive comments and empty events. Count response bytes at Envoy or the client. DEP4 EPP receives no response body. A completed stream can contain an application error. Check [transport completion](architecture.md#http-transport-and-sglang-api-invariants) and application terminals separately.
 
 | Metric | Definition |
 | --- | --- |
@@ -39,3 +56,5 @@ Capture submission, headers, frames, terminal usage, and EOF on one monotonic cl
 ## Operator qualification
 
 Compare outputs and state against an independent higher-precision mathematical reference or matching public upstream operator under established tolerances. Check causality on history-dependent ops and model quality on frozen teacher-forced histories (record free-running divergence separately). Require bitwise equality for copied bytes, exact replay, and arithmetic-preserving rewrites. Select the fastest validated route via repeated matched measurements, keep validated fallbacks for declined shapes/resources, and run instrumentation or correctness checks separately from timed runs.
+
+For DeepSeek Engram, compare repeated matched batches in both orders. Keep outputs, MTP choices and wave shapes fixed. Measure long prefill, decode and whole-batch times separately. Inspect actual stream priority and overlap before changing dispatch. A gather microbenchmark cannot determine AgentX ITL.

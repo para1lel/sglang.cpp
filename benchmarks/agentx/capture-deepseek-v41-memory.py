@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 from pathlib import Path
@@ -14,6 +16,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 RANKS = range(4)
+PROXY_CPUS = 2
+CPU_ROOT = Path("/sys/devices/system/cpu")
+MAX_PORT = 65535
 DEFAULT_FRACTION = 0.92
 DEFAULT_CONCURRENCY = 64
 TOPOLOGIES = ("tp4", "tep4", "dep4")
@@ -79,16 +84,214 @@ def resolve_topology(log: str, requested: str | None) -> tuple[str, int]:
     return topology, expected_dp
 
 
-def native_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
+def _process(log: str, name: str, launcher: int, cpus: list[int]) -> dict[str, Any]:
+    pid = int(unique_field(log, f"{name}_pid"))
+    proc = Path(f"/proc/{pid}")
+    status = (proc / "status").read_text(encoding="ascii")
+    require(
+        re.search(rf"^PPid:\s+{launcher}$", status, re.MULTILINE) and os.getpgid(pid) == pid,
+        f"Unexpected {name} parent or process group",
+    )
+    allowed = set(cpus)
+    require(
+        unique_field(log, f"{name}_cpus") == ",".join(map(str, cpus))
+        and os.sched_getaffinity(pid) == allowed,
+        f"Unexpected {name} CPU allocation, expected {cpus}",
+    )
+    for task in (proc / "task").iterdir():
+        with contextlib.suppress(ProcessLookupError):
+            require(
+                os.sched_getaffinity(int(task.name)) <= allowed,
+                f"{name} thread {task.name} outside CPU allocation {cpus}",
+            )
+    digest = hashlib.sha256()
+    with (proc / "exe").open("rb") as executable:
+        while block := executable.read(1 << 20):
+            digest.update(block)
+    sha = digest.hexdigest()
+    require(sha == unique_field(log, f"{name}_sha256"), f"Unexpected live {name} executable")
+    return {"pid": pid, "sha256": sha, "cpus": cpus}
+
+
+def _core_groups(cpus: list[int]) -> list[list[int]]:
+    allowed = set(cpus)
+    groups: dict[frozenset[int], list[int]] = {}
+    for cpu in cpus:
+        path = CPU_ROOT / f"cpu{cpu}/topology/thread_siblings_list"
+        mask: set[int] = set()
+        for item in path.read_text(encoding="ascii").split(","):
+            match = re.fullmatch(r"(\d+)(?:-(\d+))?", item.strip())
+            if match is None:
+                raise ValueError(f"Invalid sibling list in {path}")
+            first = int(match[1])
+            last = int(match[2] or match[1])
+            require(first <= last, f"Invalid sibling range in {path}")
+            mask.update(range(first, min(last, cpus[-1]) + 1))
+        groups.setdefault(frozenset(mask & allowed), []).append(cpu)
+    for siblings, members in groups.items():
+        require(siblings == set(members), f"Inconsistent sibling lists for CPUs {members}")
+    return list(groups.values())
+
+
+def _processes(log: str, launcher: int) -> dict[str, dict[str, Any]]:
+    cpus = sorted(os.sched_getaffinity(launcher))
+    reserved = 2 * PROXY_CPUS
+    try:
+        cores = _core_groups(cpus)
+    except (OSError, ValueError):
+        sharing = "topology_unavailable"
+    else:
+        sharing = "insufficient_cores" if len(cores) < len(RANKS) + reserved else None
+    require(optional_field(log, "cpu_sharing") == sharing, "Unexpected gateway CPU sharing")
+    if sharing:
+        return {name: _process(log, name, launcher, cpus) for name in ("native", "envoy", "epp")}
+    allocations = {
+        "native": cores[:-reserved],
+        "envoy": cores[-reserved:-PROXY_CPUS],
+        "epp": cores[-PROXY_CPUS:],
+    }
+    return {
+        name: _process(log, name, launcher, sorted(cpu for core in group for cpu in core))
+        for name, group in allocations.items()
+    }
+
+
+def _argv(pid: int) -> list[str]:
+    return Path(f"/proc/{pid}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+
+
+def _listeners(owners: dict[int, int], native: int) -> None:
+    sockets: dict[str, int] = {}
+    for pid in set(owners.values()):
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                link = str(fd.readlink())
+                if link.startswith("socket:"):
+                    sockets[link] = pid
+    listening: set[int] = set()
+    for family in ("tcp", "tcp6"):
+        with Path(f"/proc/net/{family}").open(encoding="ascii") as table:
+            next(table)
+            for line in table:
+                fields = line.split()
+                if fields[3] != "0A":
+                    continue
+                host, raw_port = fields[1].split(":")
+                port = int(raw_port, 16)
+                pid = sockets.get(f"socket:[{fields[9]}]")
+                if port not in owners and (pid is None or pid == native):
+                    continue
+                require(
+                    host == "0100007F" and port not in listening,
+                    f"Expected only one IPv4 loopback listener on port {port}",
+                )
+                require(
+                    port in owners and pid == owners[port],
+                    f"Unexpected listener PID {pid} on 127.0.0.1:{port}",
+                )
+                listening.add(port)
+    require(listening == owners.keys(), f"Missing loopback listeners: {owners.keys() - listening}")
+
+
+def _picker(log: str, runtime: Path, pid: int, port: int) -> None:
+    command = _argv(pid)
+    require(
+        command == shlex.split(unique_field(log, "epp_command"))
+        and Path(command[0]).name == "llm-d-epp-1.1.0-loopback-trailers"
+        and Path(command[0]).samefile(f"/proc/{pid}/exe"),
+        "Expected the live loopback build of llm-d EPP 1.1.0",
+    )
+    expected = {
+        f"--config-file={runtime}/epp.yaml",
+        f"--grpc-port={port}",
+        f"--grpc-health-port={port + 1}",
+        f"--metrics-port={port + 2}",
+        "--secure-serving=true",
+        f"--cert-path={runtime}",
+        f"--client-ca-file={runtime}/ca.crt",
+        "--drain-timeout=1s",
+    }
+    flags = {option.partition("=")[0] for option in command[1:]}
+    require(
+        expected.issubset(command) and len(flags) == len(command) - 1,
+        "Unexpected EPP ports, configuration, drain or mTLS settings",
+    )
+
+
+def _gateway(log: str, url: str, command: list[str]) -> dict[str, Any]:
+    gateway = int(unique_field(log, "gateway_port"))
+    backend = int(unique_field(log, "backend_port"))
+    epp = int(unique_field(log, "epp_port"))
+    health = int(unique_field(log, "epp_health_port"))
+    metrics = int(unique_field(log, "epp_metrics_port"))
+    require(
+        unique_field(log, "gateway_ready") == "1"
+        and url == unique_field(log, "server_ready") == f"http://127.0.0.1:{gateway}",
+        "Native DEP4 replay requires the ready llm-d gateway URL",
+    )
+    require(
+        0 < gateway < metrics <= MAX_PORT
+        and backend == gateway + 1
+        and epp == backend + len(RANKS)
+        and health == epp + 1
+        and metrics == epp + 2
+        and command[command.index("--port") + 1] == str(backend),
+        "Inconsistent native DEP4 gateway, backend or EPP ports",
+    )
+    runtime = Path(unique_field(log, "gateway_runtime"))
+    logs = Path(unique_field(log, "gateway_logs"))
+    require(runtime.is_absolute() and (runtime / "admin.sock").is_socket(), "Missing Envoy admin")
+    require(logs.is_absolute() and logs.is_dir(), "Missing gateway log directory")
+    launcher = int(unique_field(log, "gateway_pid"))
+    processes = _processes(log, launcher)
+    native = processes["native"]["pid"]
+    require(
+        command[command.index("--plugin-manifest") - 1 :] == _argv(native),
+        "Native launch command differs from the live process",
+    )
+    picker = processes["epp"]["pid"]
+    _picker(log, runtime, picker, epp)
+    envoy = processes["envoy"]["pid"]
+    envoy_command = _argv(envoy)
+    require(
+        envoy_command == shlex.split(unique_field(log, "envoy_command"))
+        and str(runtime / "envoy.yaml") in envoy_command,
+        "Envoy launch command differs from the live gateway",
+    )
+    listeners = {gateway: envoy, epp: picker, health: picker, metrics: picker}
+    listeners.update(dict.fromkeys(range(backend, epp), native))
+    _listeners(listeners, native)
+    return {
+        "gateway_pid": launcher,
+        "gateway_port": gateway,
+        "backend_port": backend,
+        "epp_port": epp,
+        "health_port": health,
+        "metrics_port": metrics,
+        "runtime": str(runtime),
+        "logs": str(logs),
+        "processes": processes,
+    }
+
+
+def _native_launch(log: str, url: str, dp_size: int) -> dict[str, Any]:
     command = shlex.split(unique_field(log, "server"))
-    port = command[command.index("--port") + 1]
-    require(url == f"http://127.0.0.1:{port}", "Replay URL differs from the native launch")
     require(
         not any(flag.partition("=")[0] == "--dep-cache-pages" for flag in command),
         "Native AgentX requires automatic cache pages",
     )
+    require(command[command.index("--dp") + 1] == str(dp_size), "Unexpected native DP size")
+    if dp_size > 1:
+        return {"gateway": _gateway(log, url, command)}
+    port = command[command.index("--port") + 1]
+    require(url == f"http://127.0.0.1:{port}", "Replay URL differs from the native launch")
+    return {}
+
+
+def native_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dict[str, Any]]:
     request(url, "/ready")
     info = json.loads(request(url, "/server_info"))
+    require(info["dp_size"] == dp_size, "Native live DP size differs from launch")
     require(
         math.isclose(float(info["gpu_memory_utilization"]), fraction, abs_tol=5e-7),
         "Native effective memory fraction differs from the launch",
@@ -204,20 +407,24 @@ def capture(
     )
     uuids = unique_field(log, "gpu_uuids_in_rank_order").split(",")
     require(len(set(uuids)) == len(RANKS) == len(uuids), "Expected four distinct GPU UUIDs")
+    native = log.startswith("server=") or "\nserver=" in log
+    launch = _native_launch(log, url, dp_size) if native else {}
     models = json.loads(request(url, "/v1/models"))["data"]
     require(
         any(model["id"] == MODEL and model.get("max_model_len") == CONTEXT for model in models),
         "Expected the pinned DeepSeek model and context length",
     )
-    native = log.startswith("server=") or "\nserver=" in log
     ranks = (
-        native_memory(log, url, fraction) if native else vllm_memory(log, url, fraction, dp_size)
+        native_memory(log, url, fraction, dp_size)
+        if native
+        else vllm_memory(log, url, fraction, dp_size)
     )
     for rank, values in enumerate(ranks):
         values.update(rank=rank, gpu_uuid=uuids[rank])
     suffix = "auto-092" if fraction == DEFAULT_FRACTION else "custom"
     return {
         "engine": "native" if native else "vllm",
+        **launch,
         "topology": topology,
         "dp_size": dp_size,
         "concurrency": concurrency,

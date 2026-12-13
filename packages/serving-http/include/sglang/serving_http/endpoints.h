@@ -96,17 +96,21 @@ struct ProtocolError {
 };
 
 struct Socket {
+    enum class Wire { idle, streaming, complete, reusable, failed };
     int fd_ = -1;
     std::shared_ptr<HttpReceipt> receipt_;
     const std::atomic<bool>* stop_ = nullptr;
     mutable int status_ = 0;
     mutable bool failed_ = false;
+    mutable Wire wire_ = Wire::idle;
     Socket(int fd, std::shared_ptr<HttpReceipt> r, const std::atomic<bool>& s);
     ~Socket();
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
     Socket(Socket&& o) noexcept;
     Socket& operator=(Socket&&) = delete;
+    int dp_rank() const noexcept;
+    void check_dp_rank(const Val* pin) const;
     void record_response(int s, bool f) const;
 };
 
@@ -141,25 +145,39 @@ bool want(const Socket& s, Sv st, Sv ty, Sv m);
 
 struct EventStream {
     enum class Format { sse, ndjson };
+    struct Event {
+        Sv payload;
+        Opt<Sv> name = kNo;
+    };
     const Socket* conn_;
-    Format fmt_;
-    Opt<std::chrono::steady_clock::time_point> last_;
-    bool ended_ = false;
-    bool corked_ = false;
-    Str buf_;
     explicit EventStream(const Socket& c, Format f = Format::sse);
     ~EventStream();
     EventStream(const EventStream&) = delete;
     EventStream& operator=(const EventStream&) = delete;
     EventStream(EventStream&&) = delete;
     EventStream& operator=(EventStream&&) = delete;
+    bool started() const;
     bool start();
     bool poll();
     bool write(Sv payload, Opt<Sv> ev = kNo);
-    void begin_batch();
+    bool begin_batch();
     bool flush();
     void cancel_batch() noexcept;
+    bool wave(int op);
     bool end();
+    bool end_error(std::initializer_list<Event> events);
+
+  private:
+    enum class Batch { ready, pending, discarded };
+    bool fail_wire() const;
+    bool open();
+    bool send(Sv data);
+    void append(Sv payload, Opt<Sv> ev);
+    bool finish_wire();
+    Format fmt_;
+    Opt<std::chrono::steady_clock::time_point> last_;
+    Batch batch_ = Batch::ready;
+    Str buf_;
 };
 std::function<bool(int)> wave_batch(EventStream& st, bool enabled = true);
 
@@ -187,7 +205,6 @@ struct TextRequest {
     bool no_stop_trim = false;
     bool replayable_reasoning = false;
     Sz choices = 1;
-    int data_parallel_rank = -1;
     Opt<Str> echo;
     Vec<Str> stop_text;
     Opt<MediaPrompt> media;
@@ -209,7 +226,6 @@ struct GenerateInput {
     bool batch = false;
     Sz count = 1;
     Sz samples = 1;
-    int data_parallel_rank = -1;
     bool indexed() const;
 };
 
@@ -225,11 +241,11 @@ Vec<BatchPrompt> parse_generate_prompts(const GenerateInput& in, const Tok& tok,
 void set_cache_salt(const JObj& o, Dopt& opt);
 TextRequest parse_chat_request(const Obj& chat, const Tok& tok, bool media_enabled,
                                bool translated = false);
-TextRequest parse_chat_request(Sv body, const Tok& tok, bool media_enabled = false);
+TextRequest parse_chat_request(const Socket& c, Sv body, const Tok& tok, bool anthropic);
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb);
 Dres vision_generate(const Tokenizer& m, Bsvc& svc, int slot, const MediaPrompt& pr,
                      const Vec<int>& exp, const Dopt& opt, const DecoderCallbacks& cb,
-                     const ModelConstraint& con, int dp = -1);
+                     const ModelConstraint& con, int dp);
 void append_ids(Str& out, const int* ids, Sz n);
 void append_score(Str& out, float v);
 void completion_failure(EventStream& st, const std::exception& err, bool nat = false);
@@ -246,10 +262,9 @@ void serve_score(const Socket& c, Bsvc& svc, int slot, const Tokenizer& tok, Sv 
 void serve_decisions(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
                      Opt<Sv> s1 = kNo);
 void serve_parse(const Socket& c, Sv body, const Tokenizer& tok, bool fn);
-int parse_data_parallel_rank(const JObj& o);
-const Arr* generate_parameter_list(const Val* v, Sz n, bool str);
+GenerateInput parse_generate_input(const Socket& c, Sv body, const Tokenizer& m);
 std::shared_ptr<NGen> make_native_generate(Bsvc& svc, const Tok& tok);
-QueuedGenerate ng_prepare(NGen& ng, Sv body);
+QueuedGenerate ng_prepare(NGen& ng, const Socket& conn, Sv body);
 void ng_abort(NGen& ng, const Socket& c, Sv body);
 void ng_session(NGen& ng, const Socket& c, const Req& rq);
 bool ollama_overrides_count(const NGen& d, Sv p);
@@ -264,6 +279,7 @@ void complete_responses(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv
 std::shared_ptr<ROut> make_responses_output(const Socket& c, EventStream& s, const RReq& rq,
                                             const TextRequest& t);
 bool ro_ctl(ROut& o, int op);
+void ro_wave(ROut& o, int op);
 bool ro_accept(ROut& o, const ChatOutputEvent& d);
 void ro_token(ROut& o, Sv p);
 void ro_finish(ROut& o, const char* reason, Sz tokens, const Dres& res, const Tokenizer& tok);
@@ -284,7 +300,7 @@ struct ServingConfig {
 
 std::shared_ptr<SvcC> make_serving_connections(ServingConfig cfg);
 const std::atomic<bool>& serving_cancelled(const SvcC& sc);
-void serving_ctl(SvcC& sc, int op);
+void serving_ctl(SvcC& sc, bool join_all);
 void serving_ctl_wait(SvcC& sc, std::chrono::milliseconds timeout);
 void serving_dispatch(SvcC& sc, Socket& c, Req req);
 
@@ -304,6 +320,7 @@ class ServingApp final : public HttpApp {
     ServingApp& operator=(const ServingApp&) = delete;
     ServingApp(ServingApp&&) = delete;
     ServingApp& operator=(ServingApp&&) = delete;
+    int dp_size() const noexcept;
     bool ready() const noexcept override;
     std::string_view health_json() const noexcept override;
     void handle(const HttpRequestView& request) override;

@@ -16,6 +16,7 @@ using SysClock = std::chrono::system_clock;
 using Sec = std::chrono::duration<double>;
 using Cv = std::condition_variable;
 using ULk = std::unique_lock<std::mutex>;
+constexpr Sv kPrometheus = "text/plain; version=0.0.4; charset=utf-8";
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
 constexpr auto arr = [](auto... x) { return std::array{x...}; };
 constexpr auto wgh = [](const Socket& s, bool ok) {
@@ -201,8 +202,7 @@ bool serve_loads(const Socket& c, const Req& r, const LoadSnap& snap, const DepM
                    static_cast<I64>(dep != nullptr ? dep->ranks[i].waiting : snap.waiting), cap);
     };
     if (prom)
-        return wraw(c, kOk, loads_prom(first, cnt, *q, row),
-                    "text/plain; version=0.0.4; charset=utf-8");
+        return wraw(c, kOk, loads_prom(first, cnt, *q, row), kPrometheus);
     return wjson(c, kOk,
                  jk("timestamp", utc_iso(false, SysClock::to_time_t(now)), "version", nullptr,
                     "accelerator",
@@ -273,6 +273,15 @@ void emit_tp_dep(Str& t, const BatchMetrics& m) {
             l.offload_skipped, "load_hit_pages", l.load_hit_pages, "load_miss_pages",
             l.load_miss_pages, "load_errors", l.load_errors);
     }
+}
+Str fmt_dep_prefill(const DepPrefillRows& pending) {
+    constexpr Sv name = "sglang_cpp:dep_pending_prefill_rows";
+    Str t;
+    t.reserve((pending.rank_count + 1) * (name.size() + 32));
+    cat(t, "# TYPE ", name, " gauge\n");
+    for (Sz r = 0; r < pending.rank_count; ++r)
+        cat(t, name, "{dp_rank=\"", r, "\"} ", pending.rows[r], '\n');
+    return t;
 }
 Str fmt_metrics(const BatchMetrics& m, const LoadSnap& snap) {
     Str t = "# Native sglang.cpp metrics\n";
@@ -354,6 +363,10 @@ template <class F> void handle_err(const Socket& c, const F& fn) {
         std::cerr << "Request failed: " << e.what() << '\n', werr(c, kErr, "Native request failed");
     }
 }
+bool is_dep_prefill(Sv p, const ServingConfig& cfg) {
+    return p == "/metrics/dep_prefill" &&
+           cfg.tok->get().profile().model_kind == SGLANG_MODEL_KIND_DEP4;
+}
 RouteMatch match_route(const Req& r, Sv p, const ServingConfig& cfg) {
     const auto& m = r.method;
     if (const auto a = cfg.response_store != nullptr ? responses_method(p) : Sv{}; !a.empty())
@@ -366,6 +379,7 @@ RouteMatch match_route(const Req& r, Sv p, const ServingConfig& cfg) {
         (cfg.tokenize && p == "/v1/messages/count_tokens"))
         return {"POST", m == "POST", true};
     if (is_mget(p) || has_w("/health /health_generate /ready /v1/models /v1/loads", p) ||
+        is_dep_prefill(p, cfg) ||
         (p == "/metrics" && (cfg.prefix_controls || cfg.service->metrics().dep.has_value())) ||
         (cfg.server_info && has_w("/server_info /get_server_info", p)) ||
         (!cfg.model_info.empty() && has_w("/model_info /get_model_info", p)))
@@ -398,9 +412,9 @@ struct ServingConnections {
         workers.emplace_back(&ServingConnections::run_aborted, this);
         workers.emplace_back([this] {
             loop_q(healths, health_cv, [&](const Socket& cn, Clock::time_point t0) {
-                wgh(cn, cfg.service->wait_for_generation(t0 + 20s, [&] {
-                    return disconnected(cn);
-                }) && cfg.service->ready());
+                const auto cancelled_probe = [&] { return disconnected(cn); };
+                wgh(cn, cfg.service->wait_for_generation(t0 + 20s, cancelled_probe, cn.dp_rank()) &&
+                            cfg.service->ready());
             });
         });
         workers.emplace_back([this] {
@@ -444,8 +458,14 @@ struct ServingConnections {
     }
     void stop(bool join_all) {
         if (!cancelled.exchange(true)) {
-            locked(
-                [&] { closing = true, pend.clear(), aux.clear(), flushes.clear(), rsock.reset(); });
+            locked([&] {
+                closing = true;
+                pend.clear();
+                aux.clear();
+                healths.clear();
+                flushes.clear();
+                rsock.reset();
+            });
             for (auto* cv : {&changed, &aux_cv, &abort_cv, &health_cv, &cache_cv})
                 cv->notify_all();
         }
@@ -463,7 +483,7 @@ struct ServingConnections {
             cache_cv.notify_one();
     }
     bool idle_reset() {
-        return disc(), run == 0 && !prep && !rst && pend.empty();
+        return disc(), run == 0 && prep == 0 && !rst && pend.empty();
     }
     template <class T> bool push_q(std::list<std::pair<Socket, T>>& q, Cv& cv, Socket& c, T v) {
         return locked([&] {
@@ -497,11 +517,11 @@ struct ServingConnections {
                 ULk lk(mu);
                 changed.wait(lk, [&] {
                     return closing ||
-                           (disc(), (rsock && run == 0 && !prep) || (!rst && !pend.empty()));
+                           (disc(), (rsock && run == 0 && prep == 0) || (!rst && !pend.empty()));
                 });
                 if (closing)
                     return;
-                if (rsock && run == 0 && !prep) {
+                if (rsock && run == 0 && prep == 0) {
                     rs.emplace(std::move(*rsock)), rsock.reset(), ++act;
                 } else {
                     work.emplace(std::move(pend.front())), pend.pop_front(), ++run, ++act;
@@ -548,10 +568,14 @@ struct ServingConnections {
             const bool idle = idle_reset();
             if (idle) {
                 rst = true, lk.unlock();
-                const auto r = defer([&] { rel(nullptr, &rst, nullptr); });
+                const auto r = defer([&] {
+                    lk.lock();
+                    rst = false;
+                    changed.notify_all();
+                    cache_cv.notify_one();
+                });
                 if (cfg.service->reset_prefix_cache())
                     return 0;
-                lk.lock();
             }
             if (timeout == 0.0)
                 return 1;
@@ -592,7 +616,8 @@ struct ServingConnections {
         if (closing || disconnected(c))
             return;
         disc();
-        if (pend.size() >= static_cast<Sz>(rst ? 0 : cap - run) + static_cast<Sz>(cap)) {
+        if (pend.size() + static_cast<Sz>(prep) >=
+            static_cast<Sz>(rst ? 0 : cap - run) + static_cast<Sz>(cap)) {
             lk.unlock();
             if (!tok_err)
                 fail(kUnavail, "Native completion queue is full");
@@ -600,15 +625,18 @@ struct ServingConnections {
             return;
         }
         if (gen) {
-            prep = true, lk.unlock();
-            const auto done = defer([&] {
-                if (prep)
-                    rel(nullptr, &prep, nullptr);
-            });
-            pr = ng_prepare(*cfg.ng, r.body);
-            if (pr.complete)
+            ++prep;
+            lk.unlock();
+            {
+                const auto done = defer([&] {
+                    lk.lock();
+                    --prep;
+                    changed.notify_all();
+                    cache_cv.notify_one();
+                });
+                pr = ng_prepare(*cfg.ng, c, r.body);
                 r.body.clear();
-            lk.lock(), prep = false, changed.notify_all(), cache_cv.notify_one();
+            }
             if (closing || disconnected(c))
                 return;
         }
@@ -667,6 +695,13 @@ struct ServingConnections {
                       : wtok(c, {kBad, "Bad Request", kM});
     }
     bool serve_get(Socket& c, const Req& r, Sv p) {
+        if (is_dep_prefill(p, cfg)) {
+            if (r.method != "GET")
+                return wmna(c, "GET", r.method == "HEAD");
+            chk(r.body.empty(), kNf, "Expected an empty DEP prefill metrics request");
+            const auto pending = cfg.service->dep_prefill_rows();
+            return pending.rank_count != 0 && wraw(c, kOk, fmt_dep_prefill(pending), kPrometheus);
+        }
         if (p == "/health_generate") {
             if (r.method != "GET")
                 return wmna(c, "GET", r.method == "HEAD");
@@ -709,8 +744,7 @@ struct ServingConnections {
         if (p == "/metrics") {
             const auto m = cfg.service->metrics();
             if (cfg.prefix_controls || m.dep.has_value())
-                return wraw(c, kOk, fmt_metrics(m, snapshot()),
-                            "text/plain; version=0.0.4; charset=utf-8");
+                return wraw(c, kOk, fmt_metrics(m, snapshot()), kPrometheus);
         }
         return false;
     }
@@ -794,8 +828,8 @@ struct ServingConnections {
     std::list<std::pair<Socket, Clock::time_point>> healths;
     std::list<std::pair<Socket, double>> flushes;
     Opt<Socket> rsock;
-    int run = 0, act = 0;
-    bool prep = false, rst = false, closing = false;
+    int run = 0, act = 0, prep = 0;
+    bool rst = false, closing = false;
     Vec<std::thread> workers;
 };
 std::shared_ptr<SvcC> make_serving_connections(ServingConfig cfg) {
@@ -804,13 +838,8 @@ std::shared_ptr<SvcC> make_serving_connections(ServingConfig cfg) {
 const std::atomic<bool>& serving_cancelled(const SvcC& sc) {
     return sc.cancelled;
 }
-void serving_ctl(SvcC& sc, int op) {
-    if (op != 1) {
-        sc.stop(op == 2);
-        return;
-    }
-    ULk lk(sc.mu);
-    sc.idle_cv.wait(lk, [&] { return sc.act == 0; });
+void serving_ctl(SvcC& sc, bool join_all) {
+    sc.stop(join_all);
 }
 void serving_ctl_wait(SvcC& sc, std::chrono::milliseconds timeout) {
     ULk lk(sc.mu);

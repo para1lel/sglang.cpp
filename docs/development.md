@@ -32,7 +32,7 @@ sha256sum "$snapshot/xmake.lua" "$work/install/bin/sglang-server" "$work/install
 
 Keep `bin/` and `packages/` together when installing or relocating artifacts (`runtime.json` resolves relative plugin `.so` paths from its own directory). After applying patches to `$snapshot`, verify added/modified files with `sha256sum --check` and confirm deletions before configuring.
 
-For DeepSeek production builds, compile `ops-deepseek-v41` (SM100a CUDA kernels) and `model-deepseek-v41` (pure-C++23 orchestration) with pinned CUTLASS `v4.9.0`/CuTe headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
+Build DeepSeek `ops-deepseek-v41` (SM100a CUDA) and `model-deepseek-v41` (C++23) with pinned CUTLASS `v4.9.0`/CuTe headers. Keep notices in `share/licenses/`. Qualify from an independent install without external vLLM dependencies. Only direct `sglang-server --lmcache-disable` supports Python-free serving. The default LMCache daemon and [DEP4 launcher](deepseek-v41-agentx.md#native-dep4-gateway) require Python independently. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
 
 ## Repository constraints
 
@@ -50,8 +50,35 @@ Every directory under `packages/` must build a dynamic V2 `.so` plugin (`set_kin
 
 - `tests/test_plugin_runtime_v2.py`: pure-C11 ABI compilation, lifecycle, DAG resolution, hot-plug/unplug, incremental reload, and rollback tests.
 - `tests/test_plugin_architecture_contract.py`: static repository invariants, standalone CPU `serving-http` live plug/unplug/SIGHUP/self-reload tests, and ELF binary audits.
-- `tests/test_http_api_contract.py`: opt-in 19-test black-box HTTP contract suite (`SGLANG_TEST_BASE_URL`).
+- `tests/test_http_api_contract.py`: opt-in black-box HTTP contract suite (`SGLANG_TEST_BASE_URL`).
 - `tests/test_inference_accuracy.py`: opt-in first-principles accuracy regression suite comparing live servers against pinned vLLM or baseline references (`SGLANG_TEST_BASE_URL`, `SGLANG_ACCURACY_REF`).
+
+For native DEP4, set `SGLANG_TEST_BASE_URL` to the [gateway URL](deepseek-v41-agentx.md#native-dep4-gateway), for example `http://127.0.0.1:17384`. The live client requires `Server: envoy` on `/server_info`. Run `tests/test_http_api_contract.py`, `tests/test_http_dp_routing.py` and `tests/test_http_transport.py` without other traffic. The transport suite connects directly to native rank 0. The routing suite checks listener rank, shared session history, cross-port cancellation, conflicting rank assertions and stream cleanup. For accuracy checks, `SGLANG_ACCURACY_DP_RANK=R` sends native `/generate` requests directly to port `G+1+R` for rank `R` (0–3). Keep the gateway base URL and leave the rank unset for normal routing.
+
+Require replay preflight to accept Envoy and reject all four backend URLs. Retain executable hashes, configurations and ready/final snapshots. Reconcile EPP assignments with Envoy upstreams and per-rank admissions. Count drain cancellations separately.
+
+Reject overlapping `/generate` IDs. Roll back partial registration before unlocking. Keep IDs through engine drain and session commit or rollback. Release them before JSON, `[DONE]` or terminal errors. Test immediate cross-rank reuse with expanded batches and delayed cleanup, with and without the [HTTP marker](architecture.md#http-transport-and-sglang-api-invariants).
+
+For saturation probes, reconcile Envoy upstreams with per-rank counters and both scorer totals. The [EPP logger](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/pkg/log/zap/zap.go#L198-L205) records the first 100 occurrences per second, then every hundredth. [Zap groups by level and message](https://github.com/uber-go/zap/blob/v1.28.0/zapcore/sampler.go#L213-L230). Keep missing internal EPP IDs null. Totals cannot establish individual assignments.
+
+- Test affinity, saturation and backlog from queue through wave commit. Keep `running_requests` lane-only. At peak 40, compare zero active requests against one with zero pending rows. Expect the first rank to win at 104,857 pending rows and lose at 104,858. Only successful unmarked bodyless `GET /metrics/dep_prefill` polls support reuse. Idle connections release admission and close on shutdown.
+- Test aliases, forged routing headers and EPP outages. Pause EPP and verify HTTP 503 without dispatch. Check TLS recovery after keepalive expiry. The 5 s response timeout cannot bound picker outages.
+- Compare JSON, streams and errors directly and through Envoy. For Ollama, verify the final decoded text. Interrupt upstream after `[DONE]` and during a trailer. Check EPP’s active count after disconnect. A bare final zero chunk can give clients HTTP 200 while EPP records cancellation.
+- FIN permits replies after complete requests. FIN cannot distinguish abandonment from half-close. Cancellation may await RST, write failure, abort or shutdown. Test both FIN and RST. After revocation, check Messages block boundaries and Responses sequence numbers on errors.
+- At saturation, verify HEAD, marked and unmarked 503s. Allow 500 ms for 64 KiB headers and 2 s to write. After `SHUT_WR`, drain ≤1 s within the body budget. Count `epochs[].rejected_requests` once each. Transport-wide `/_runtime` counter `overload_drops` covers failures through half-close, excluding drain expiry. Neither proves receipt.
+- Send `SIGTERM` to the launcher. Allow 30 s for Envoy drain. Check both final snapshots independently, even after timeout. Check cleanup of all listeners, children and GPU leases.
+
+Allow 32 GiB beyond the remaining aligned Engram allocation. The loader checks global `MemAvailable` and bound-node capacity every 2 GiB. It discounts `Dirty` and `Writeback` against inactive file pages first, then active ones. Node capacity adds all remaining inactive pages and half the remaining active pages to `MemFree`. Missing bound-node fields fail loading. Unbound fallback checks global capacity only. Registered memory requests `MADV_HUGEPAGE` without forced collapse. See [placement evidence](deepseek-v41-agentx.md#native-memory-checks).
+
+For [tiered LMCache](plugins.md#deepseek-external-kv-storage), provide writable `/dev/shm`, an `O_DIRECT` disk directory and the LMCache 0.5.9 environment. Set `SGLANG_KVCACHE_LMCACHE_SO` to the built plugin. Run `tests/test_kvcache_lmcache.py`, `tests/test_lmcache_pressure.py` and `tests/test_lmcache_budget.py` with pytest. Check for skipped integration cases.
+
+- Check both capacity ceilings and `lmcache.pages_stored`, `pages_loaded`, `pages_not_admitted`, `loads_err` and `stores_err` in `/server_info`. `load_prepares` counts attempted windows per load. Engine `lmcache_load_miss_pages` includes missing prefix hints.
+- Record `stores_partial`, `loads_busy` and `shm_population_failures`. Under `lmcache.daemon`, verify `healthy`, `l2_adapter_count=1`, `l2_backend=fs_native` and `l2_use_odirect=true`. Record `l1_entries`, `l1_used_bytes`, `spill_errors`, `disk_read_errors` and `disk_delete_errors`. Report zero activity explicitly.
+- Force watermark crossings with a small pool. Reconcile physical files with `lmcache.daemon.l2_entries`, `l2_quarantined_entries` and `l2_used_bytes`. Require positive `spill_pages` and `disk_read_pages` with exact restored bytes. Check prefix eviction order, duplicate stores, damaged files and cold reads during disjoint spills.
+- Interrupt spill and disk polling separately. Check readiness before requesting statistics. Inject lost CLEAR replies and confirmed deletion failures. Check hint invalidation and [recovery](plugins.md#deepseek-external-kv-storage). Kill the daemon. Test failed restart and idle retry from a short-lived thread. Require fresh storage, no stale hits and one epoch advance.
+- Cross the CLEAR deadline on the final receive. Accept validated success or confirmed retry. Reject incomplete replies and late progress. Progress cannot extend the absolute 20-interval limit.
+
+Exercise disk reads separately when [AgentX](deepseek-v41-agentx.md#formal-dep4-result) fits DRAM. Verify that cold reads leave no persistent duplicate and reset clears both tiers.
 
 ### Plugin code size
 

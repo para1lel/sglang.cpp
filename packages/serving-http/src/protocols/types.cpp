@@ -1,5 +1,4 @@
 #include "sglang/serving_http/types.h"
-#include "sglang/serving_http/engine_client.h"
 #include "sglang/serving_http/text_stop.h"
 
 namespace sglang::serving_http {
@@ -86,20 +85,12 @@ bool BatchRequestId::aborted_waiting() const {
     return s == State::aborted_waiting || s == State::finished_waiting_abort;
 }
 
-std::size_t BatchPrompt::prompt_tokens() const {
-    return model_media ? expanded_tokens : prompt.size();
-}
-
-TextStopFactory make_native_text_stop(std::shared_ptr<const NativeTextStops> stops) {
-    if (!stops)
-        return {};
-    return [stops = std::move(stops)] {
-        const std::shared_ptr<const TextStops> pat(stops, &stops->stops);
-        return [stops, stop = TokenTextStop(pat)](const int* tok, int n, bool term,
-                                                  std::optional<std::size_t>& m) mutable {
-            return stop.match_native(*stops->tokenizer, tok, n, term, m);
-        };
+TextStopMatch make_native_text_stop(const std::shared_ptr<const NativeTextStops>& stops) {
+    const auto* tok = stops->tokenizer;
+    std::shared_ptr<const TextStops> pat(stops, &stops->stops);
+    return [tok, stop = TokenTextStop(std::move(pat))](const int* ids, int n, bool term,
+                                                       std::optional<std::size_t>& m) mutable {
+        return stop.match_native(*tok, ids, n, term, m);
     };
 }
-
 }

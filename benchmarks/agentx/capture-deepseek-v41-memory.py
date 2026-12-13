@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 RANKS = range(4)
 PROXY_CPUS = 2
+CPU_ROOT = Path("/sys/devices/system/cpu")
 MAX_PORT = 65535
 DEFAULT_FRACTION = 0.92
 DEFAULT_CONCURRENCY = 64
@@ -112,14 +113,46 @@ def _process(log: str, name: str, launcher: int, cpus: list[int]) -> dict[str, A
     return {"pid": pid, "sha256": sha, "cpus": cpus}
 
 
+def _core_groups(cpus: list[int]) -> list[list[int]]:
+    allowed = set(cpus)
+    groups: dict[frozenset[int], list[int]] = {}
+    for cpu in cpus:
+        path = CPU_ROOT / f"cpu{cpu}/topology/thread_siblings_list"
+        mask: set[int] = set()
+        for item in path.read_text(encoding="ascii").split(","):
+            match = re.fullmatch(r"(\d+)(?:-(\d+))?", item.strip())
+            if match is None:
+                raise ValueError(f"Invalid sibling list in {path}")
+            first = int(match[1])
+            last = int(match[2] or match[1])
+            require(first <= last, f"Invalid sibling range in {path}")
+            mask.update(range(first, min(last, cpus[-1]) + 1))
+        groups.setdefault(frozenset(mask & allowed), []).append(cpu)
+    for siblings, members in groups.items():
+        require(siblings == set(members), f"Inconsistent sibling lists for CPUs {members}")
+    return list(groups.values())
+
+
 def _processes(log: str, launcher: int) -> dict[str, dict[str, Any]]:
     cpus = sorted(os.sched_getaffinity(launcher))
     reserved = 2 * PROXY_CPUS
-    split = len(cpus) >= len(RANKS) + reserved
+    try:
+        cores = _core_groups(cpus)
+    except (OSError, ValueError):
+        sharing = "topology_unavailable"
+    else:
+        sharing = "insufficient_cores" if len(cores) < len(RANKS) + reserved else None
+    require(optional_field(log, "cpu_sharing") == sharing, "Unexpected gateway CPU sharing")
+    if sharing:
+        return {name: _process(log, name, launcher, cpus) for name in ("native", "envoy", "epp")}
+    allocations = {
+        "native": cores[:-reserved],
+        "envoy": cores[-reserved:-PROXY_CPUS],
+        "epp": cores[-PROXY_CPUS:],
+    }
     return {
-        "native": _process(log, "native", launcher, cpus[:-reserved] if split else cpus),
-        "envoy": _process(log, "envoy", launcher, cpus[-reserved:-PROXY_CPUS] if split else cpus),
-        "epp": _process(log, "epp", launcher, cpus[-PROXY_CPUS:] if split else cpus),
+        name: _process(log, name, launcher, sorted(cpu for core in group for cpu in core))
+        for name, group in allocations.items()
     }
 
 

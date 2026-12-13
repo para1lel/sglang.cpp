@@ -35,6 +35,7 @@ MAX_PORT = 65535 - METRICS_OFFSET
 EPP = "llm-d-epp-1.1.0-loopback-trailers"
 ENVOY = "envoy-1.40.2"
 PROXY_CPUS = 2
+CPU_ROOT = Path("/sys/devices/system/cpu")
 DRAIN_SECONDS = 30
 LIBC = CDLL(None, use_errno=True)
 
@@ -174,16 +175,50 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def _physical_cores(allowed: set[int]) -> list[set[int]]:
+    highest = max(allowed)
+    cores: list[set[int]] = []
+    owners: dict[int, set[int]] = {}
+    for cpu in sorted(allowed):
+        path = CPU_ROOT / f"cpu{cpu}/topology/thread_siblings_list"
+        siblings: set[int] = set()
+        for item in path.read_text(encoding="ascii").split(","):
+            first, separator, last = item.strip().partition("-")
+            if not first.isdecimal() or (separator and not last.isdecimal()):
+                raise ValueError(f"Invalid CPU list in {path}")
+            start, end = int(first), int(last or first)
+            if end < start:
+                raise ValueError(f"Invalid CPU range in {path}")
+            siblings.update(range(start, min(highest, end) + 1))
+        siblings &= allowed
+        if cpu not in siblings:
+            raise ValueError(f"Missing CPU {cpu} in {path}")
+        for sibling in siblings:
+            if owners.setdefault(sibling, siblings) != siblings:
+                raise ValueError(f"Inconsistent CPU topology in {path}")
+        if cpu == min(siblings):
+            cores.append(siblings)
+    return cores
+
+
 def _role_cpus() -> dict[str, str]:
-    cpus = [str(cpu) for cpu in sorted(os.sched_getaffinity(0))]
+    allowed = os.sched_getaffinity(0)
     reserved = 2 * PROXY_CPUS
-    if len(cpus) < RANKS + reserved:
-        return dict.fromkeys(("native", "envoy", "epp"), ",".join(cpus))
-    return {
-        "native": ",".join(cpus[:-reserved]),
-        "envoy": ",".join(cpus[-reserved:-PROXY_CPUS]),
-        "epp": ",".join(cpus[-PROXY_CPUS:]),
-    }
+    try:
+        cores = _physical_cores(allowed)
+    except (OSError, ValueError):
+        print("cpu_sharing=topology_unavailable")
+    else:
+        if len(cores) >= RANKS + reserved:
+            envoy = set().union(*cores[-reserved:-PROXY_CPUS])
+            epp = set().union(*cores[-PROXY_CPUS:])
+            return {
+                "native": ",".join(map(str, sorted(allowed - envoy - epp))),
+                "envoy": ",".join(map(str, sorted(envoy))),
+                "epp": ",".join(map(str, sorted(epp))),
+            }
+        print("cpu_sharing=insufficient_cores")
+    return dict.fromkeys(("native", "envoy", "epp"), ",".join(map(str, sorted(allowed))))
 
 
 def _listeners(ports: Container[int]) -> Iterator[tuple[int, str, str]]:

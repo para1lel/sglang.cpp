@@ -153,7 +153,10 @@ struct DebtInput {
 struct PrefillPressure {
     int ready = 0;
     int heavy = 0;
+    std::array<int, kDepRanks> rank_rows{};
+    int rank_count = 0;
     void add(const DepRank& rk);
+    int quantile_rows(int dp_ranks) const noexcept;
 };
 struct PrefillCapArgs {
     int dp_ranks;

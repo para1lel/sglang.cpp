@@ -780,7 +780,7 @@ void dep8_cap_and_pacing() {
              Tier{111, 1, 3},
              Tier{112, 3, 4},
              Tier{151, 3, 4},
-             Tier{152, 4, 6},
+             Tier{152, 4, 5},
          }) {
         expect(detail::dep_next_decode_debt({0, t.decodes, 8, 1024, 8}) == t.small,
                "DEP8 wrong decode tier at 1024 rows");
@@ -889,6 +889,61 @@ void dep_pacing_caps_and_sha_keys() {
     expect(std::memcmp(full[1].bytes, kH1.data(), 32) == 0, "SHA-256 page1 mismatch");
     expect(std::memcmp(inc[1].bytes, kH1.data(), 32) == 0, "extend_suffix_keys mismatch");
 }
+void dep8_quantile_cap_and_single_rank_heavy() {
+    Requests req;
+    std::vector<detail::DepRank> ranks;
+    ranks.reserve(8);
+    for (int r = 0; r < 8; ++r)
+        ranks.emplace_back(512);
+    req.attach(ranks[0], {0, 100000});
+    detail::PrefillPressure p1;
+    for (const auto& rk : ranks)
+        p1.add(rk);
+    expect(p1.quantile_rows(8) == 0 && detail::dep_prefill_cap({8, 32768, true, p1}) == 2048,
+           "Single straggler rank inflated DEP8 cap");
+    for (int r = 1; r < 5; ++r)
+        req.attach(ranks[r], {0, 5000});
+    detail::PrefillPressure p5;
+    for (const auto& rk : ranks)
+        p5.add(rk);
+    expect(p5.quantile_rows(8) == 5000 && detail::dep_prefill_cap({8, 32768, true, p5}) == 5120,
+           "DEP8 5-rank quantile cap failed");
+    for (int r = 1; r < 5; ++r)
+        req.attach(ranks[r], {1, 4000});
+    detail::PrefillPressure p_hi;
+    for (const auto& rk : ranks)
+        p_hi.add(rk);
+    expect(detail::dep_prefill_cap({8, 32768, true, p_hi}) == 6144,
+           "DEP8 quantile cap exceeded 6144 ceiling");
+    detail::DepRank single(512);
+    for (int i = 0; i < 8; ++i) {
+        auto& d = req.attach(single, {i, 64});
+        d.in.options.max_new_tokens = 128;
+        d.pos = d.pend;
+        d.emitted = 1;
+    }
+    auto& heavy = req.attach(single, {8, 16384});
+    sglang::engine::DepOptions opt;
+    opt.page_capacity = 512;
+    opt.single_rank_heavy_debt = 2;
+    int debt = 0;
+    int hold = 0;
+    detail::DepWave w0(1);
+    detail::dep_plan_decode(single, 0, w0, opt);
+    detail::dep_complete_plan(std::span(&single, 1), w0, opt, debt, hold);
+    expect(w0.dec == 8 && w0.pre > 0 && debt == 2, "Single-rank heavy prefill did not set debt");
+    heavy.commit_position(w0.lanes[0][w0.plans[0].lane_count - 1].end);
+    auto& light = req.attach(single, {9, 1024});
+    detail::DepWave w1(1);
+    detail::dep_plan_decode(single, 0, w1, opt);
+    detail::dep_complete_plan(std::span(&single, 1), w1, opt, debt, hold);
+    expect(w1.pre == 1024 && debt == 1, "Short prefill failed to bypass single-rank heavy debt");
+    light.commit_position(light.pend);
+    detail::DepWave w2(1);
+    detail::dep_plan_decode(single, 0, w2, opt);
+    detail::dep_complete_plan(std::span(&single, 1), w2, opt, debt, hold);
+    expect(w2.pre == 0 && debt == 0, "Heavy prefill did not wait for single-rank debt repayment");
+}
 }
 
 int main() {
@@ -929,6 +984,7 @@ int main() {
         dep8_cap_and_pacing();
         dep8_wave_and_override();
         dep_pacing_caps_and_sha_keys();
+        dep8_quantile_cap_and_single_rank_heavy();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "dep_wave.cpp:" << error.what() << '\n';

@@ -14,7 +14,7 @@ namespace {
 using sz = size_t;
 using i32 = int32_t;
 using SpanF = std::span<const float>;
-struct DepOptions {
+struct Opts {
     i32 page_tokens = 0, page_capacity = 0, max_lanes = 0, max_target_rows = 0, mtp_steps = 0,
         cuda_graphs = 0;
 };
@@ -22,7 +22,6 @@ struct MediaReplay {
     i32 restore_slot = -1;
     SglangModelDepMediaCaptureV2 capture[SGLANG_MODEL_DEP_CAPTURES_V2]{{-1, 0}, {-1, 0}};
 };
-using Opts = DepOptions;
 using LanePlan = SglangModelDepLanePlanV2;
 using MediaCap = SglangModelDepMediaCaptureV2;
 using TokLp = SglangModelTokenLogprobsV2;
@@ -270,8 +269,7 @@ struct Sampler {
         i32 last = -1;
         for (i32 t = 0; t < kV; ++t)
             if (probs[t] > 0) {
-                draw -= probs[t];
-                if (draw <= 0)
+                if (draw -= probs[t]; draw <= 0)
                     return t;
                 last = t;
             }
@@ -402,8 +400,7 @@ TargetModel make_target(const Runtime& rt, const Opts& o, SglangGpuCommGroupV2* 
         rt.gpu,
         rt.gpu_context,
         g,
-        TargetModelConfig(o.max_lanes, o.page_tokens, 1, o.max_target_rows, o.mtp_steps != 0, par),
-    };
+        TargetModelConfig(o.max_lanes, o.page_tokens, 1, o.max_target_rows, o.mtp_steps != 0, par)};
 }
 void push_token(Output& out, Request& r, i32 tok, SpanF lg) {
     if (tok < 0) {
@@ -483,8 +480,7 @@ void classify_lane_scores(RankWave& w, WaveLane& l, sz off) {
 Output finish_prefill(Sampler& sampler, const WaveLane& l, SpanF lg, std::optional<i32> sampled) {
     auto& r = *l.request;
     Output out{};
-    out.committed = l.end;
-    if (as<sz>(l.end) != r.prompt.size())
+    if (out.committed = l.end; as<sz>(l.end) != r.prompt.size())
         return out;
     out.present = true, out.prompt_scored = r.score_prompt();
     for (const auto& s : r.prompt_scores)
@@ -677,23 +673,23 @@ struct SessionState {
     std::vector<TargetAttentionSpec> make_attention_specs() {
         const bool trim = should_trim(waves, dp_ranks);
         std::vector<TargetAttentionSpec> specs(as<sz>(dp_ranks));
-        for (int r = 0; r < dp_ranks; ++r) {
+        par_ranks(model.state_->pool.get(), dp_ranks, [&](int r) {
             auto& w = waves[r];
             const i32 n = build_attention_rows(w, trim);
             specs[r] = {w.attention, n, !w.images.empty(), is_full_verification(w)};
-        }
+        });
         return specs;
     }
     std::vector<TargetRankBatch> make_batches(bool attention_ready = false) {
         const bool trim = attention_ready ? false : should_trim(waves, dp_ranks);
         std::vector<TargetRankBatch> batches(as<sz>(dp_ranks));
-        for (int r = 0; r < dp_ranks; ++r) {
+        par_ranks(model.state_->pool.get(), dp_ranks, [&](int r) {
             auto& w = waves[r];
             if (!attention_ready)
                 static_cast<void>(build_attention_rows(w, trim));
             build_token_rows(w),
                 batches[r] = {w.attention, w.tokens, w.history, w.images, is_full_verification(w)};
-        }
+        });
         return batches;
     }
     void launch_scores(i32 rank, RankWave& w, DraftModel* draft, bool graphs) {
@@ -724,10 +720,9 @@ struct SessionState {
         auto& r = *l.request;
         Output out{};
         out.committed = l.plan->begin + 1, out.decode = true, out.present = true;
-        if (!l.proposal) {
-            push_token(out, r, sampled ? *sampled : sampler.sample(r, lg), lg);
-            return out;
-        }
+        if (!l.proposal)
+            return push_token(out, r, sampled ? *sampled : sampler.sample(r, lg), lg),
+                   std::move(out);
         const auto prop = *l.proposal;
         r.random = w.proposals[prop].random, out.drafted = draft_block_size;
         DraftCommit ver{};
@@ -746,10 +741,8 @@ struct SessionState {
                                           std::span(target_probs).subspan(i * kV, kV));
             ver = ok ? draft->verify(prop, target_probs, r.random) : DraftCommit{0, -1};
         }
-        if (ver.next_token < 0) {
-            push_token(out, r, -1, {});
-            return out;
-        }
+        if (ver.next_token < 0)
+            return push_token(out, r, -1, {}), std::move(out);
         const auto row_lg = [&](int i) {
             return l.verification ? SpanF{} : lg.subspan(as<sz>(i) * kV, kV);
         };
@@ -758,8 +751,7 @@ struct SessionState {
                 ++out.committed;
                 out.finish != kFNone)
                 return out;
-        push_token(out, r, ver.next_token, row_lg(ver.accepted));
-        return out;
+        return push_token(out, r, ver.next_token, row_lg(ver.accepted)), std::move(out);
     }
     std::vector<Output> consume_rank(i32 rank, RankWave& w, DraftModel* draft) {
         const auto scores = model.read_logits(rank);
@@ -836,6 +828,12 @@ struct SessionState {
             asp[r] = {abuf[r].data(), w.lanes.size()};
         }
         return model.state_->forward_from_draft(drafts, {asp.data(), as<sz>(dp_ranks)}), true;
+    }
+    void sync_scores() const {
+        par_ranks(model.state_->pool.get(), dp_ranks, [&](int r) {
+            if (auto& rk = *model.state_->ranks[r]; rk.scores_pending)
+                rk.stream.synchronize(), rk.scores_pending = false;
+        });
     }
     void collect_proposals(std::span<DraftModel* const> drafts) {
         auto props = DraftModel::finish_propose_wave(drafts);
@@ -927,16 +925,16 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
     if (plans.size() != as<sz>(s.dp_ranks))
         throw std::invalid_argument("DeepSeek wave rank plan count mismatch");
     const auto drafts = s.model.draft();
+    const auto* const lp = s.model.state_->pool.get();
     std::array<std::span<const DraftRequest>, kRanks> dreqs{};
-    bool propose = false;
-    bool has_rows = false;
-    for (int r = 0; r < s.dp_ranks; ++r) {
+    par_ranks(lp, s.dp_ranks, [&](int r) {
         if (plans[r].rank != r)
             throw std::invalid_argument("DeepSeek wave rank plans must be in rank order");
-        s.prepare_rank(s.waves[r], plans[r], drafts[r]), dreqs[r] = s.waves[r].drafts,
-                                                         propose |= !dreqs[r].empty(),
-                                                         has_rows |= !s.waves[r].lanes.empty();
-    }
+        s.prepare_rank(s.waves[r], plans[r], drafts[r]), dreqs[r] = s.waves[r].drafts;
+    });
+    const auto aw = std::span(s.waves).first(as<sz>(s.dp_ranks));
+    const bool propose = std::ranges::any_of(aw, [](const auto& w) { return !w.drafts.empty(); });
+    const bool has_rows = std::ranges::any_of(aw, [](const auto& w) { return !w.lanes.empty(); });
     const bool graphs = s.opts.cuda_graphs != 0 && has_rows;
     try {
         const DevicePoolScope scope(s.pools);
@@ -949,11 +947,11 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
         }
         if (!dev_handoff)
             s.model.forward(s.make_batches(propose), graphs);
-        const auto* const lp = s.model.state_->pool.get();
         par_ranks(lp, s.dp_ranks,
                   [&](int r) { s.launch_scores(r, s.waves[r], drafts[r], graphs); });
         if (dev_handoff)
             s.collect_proposals(drafts);
+        s.sync_scores();
         std::array<std::vector<Output>, kRanks> results;
         for (int r = 0; r < s.dp_ranks; ++r)
             results[r] = s.consume_rank(r, s.waves[r], drafts[r]);

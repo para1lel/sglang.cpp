@@ -35,6 +35,7 @@ configure_topology() {
             dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-8192}
             default_devices=0,1
             default_server_cpus=0-47
+            topology_extra=(--dep-mixed-prefill-cap "${AGENTX_DEP_MIXED_PREFILL_CAP:-4096}")
             ;;
         tep2)
             topology=tep2 tp_size=2 dp_size=1 ep_size=2 world_size=2
@@ -44,6 +45,7 @@ configure_topology() {
             dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-8192}
             default_devices=0,1
             default_server_cpus=0-47
+            topology_extra=(--dep-mixed-prefill-cap "${AGENTX_DEP_MIXED_PREFILL_CAP:-4096}")
             ;;
         tp4)
             topology=tp4 tp_size=4 dp_size=1 ep_size=1 world_size=4
@@ -82,6 +84,9 @@ configure_topology() {
             default_server_cpus=0-31,48-79
             topology_extra=(--lmcache-dram-gb "${AGENTX_LMCACHE_DRAM_GB:-512}"
                 --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}")
+            if [[ ! ${AGENTX_ENGRAM_HOST_OFFLOAD:-} =~ ^(1|true|on)$ ]]; then
+                topology_extra+=(--no-engram-host-offload)
+            fi
             ;;
         *)
             printf 'Unsupported topology %s; expected tp2, tep2, tp4, tep4, dep4, or dep8.\n' \
@@ -89,7 +94,7 @@ configure_topology() {
             exit 2
             ;;
     esac
-    if [[ -n ${AGENTX_DEP_MIXED_PREFILL_CAP:-} ]]; then
+    if [[ $topology != tep2 && -n ${AGENTX_DEP_MIXED_PREFILL_CAP:-} ]]; then
         topology_extra+=(--dep-mixed-prefill-cap "$AGENTX_DEP_MIXED_PREFILL_CAP")
     fi
     if [[ -n ${AGENTX_DEP_MAX_DECODE_DEBT:-} ]]; then
@@ -97,6 +102,12 @@ configure_topology() {
     fi
     if [[ -n ${AGENTX_DEP_MAX_PREFILL_HOLD:-} ]]; then
         topology_extra+=(--dep-max-prefill-hold "$AGENTX_DEP_MAX_PREFILL_HOLD")
+    fi
+    if [[ $topology != dep8 && ${AGENTX_ENGRAM_HOST_OFFLOAD:-} =~ ^(0|false|off)$ ]]; then
+        topology_extra+=(--no-engram-host-offload)
+    fi
+    if [[ ${AGENTX_LMCACHE_DISABLE:-} =~ ^(1|true|on)$ ]]; then
+        topology_extra+=(--lmcache-disable)
     fi
 }
 
@@ -168,7 +179,7 @@ serve_native() {
     fi
     local -a extra_flags=("${topology_extra[@]}")
     local arg has_lmcache_disable=0
-    for arg in "$@"; do
+    for arg in "${extra_flags[@]}" "$@"; do
         if [[ $arg == --lmcache-disable || $arg == --lmcache-disable=1 ||
               $arg == --lmcache-disable=true || $arg == --lmcache-disable=on ]]; then
             has_lmcache_disable=1

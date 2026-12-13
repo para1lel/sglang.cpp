@@ -1,4 +1,5 @@
 #include "sglang/ops_deepseek_v41/detail/kernels.h"
+#include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 namespace sglang::ops_deepseek_v41 {
@@ -17,7 +18,9 @@ constexpr int max_local_experts = 384;
 constexpr int scale_width = 32;
 constexpr int scale_rows = 128;
 constexpr int scale_tile_cols = 4;
-constexpr int dispatch_smem_cap = 8192;
+constexpr int dispatch_smem_cap = 18432;
+constexpr int dispatch_local_smem_cap = 4096;
+constexpr unsigned dispatch_threads = 1024;
 constexpr float swiglu_limit = 10.0F;
 constexpr unsigned persistent_blocks = 592;
 constexpr unsigned gather_threads = 320;
@@ -337,7 +340,8 @@ __device__ void assign_rank_routes(const PeerTable& peers, RankRange rr, const D
         assign_route({ids[i], rr.rank, i, rr.base_expert}, cfg, out, meta);
 }
 __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, BarrierSpec bar,
-                                             DispatchConfig cfg) {
+                                             DispatchConfig cfg, int smem_cap) {
+    extern __shared__ int32_t smem_ids[];
     __shared__ uint64_t ep;
     __shared__ uint32_t counts[max_local_experts];
     __shared__ uint32_t offsets[max_local_experts + 1];
@@ -345,7 +349,6 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
     __shared__ uint32_t cursors[max_local_experts];
     __shared__ int rank_n[dep_ranks];
     __shared__ int rank_off[dep_ranks + 1];
-    __shared__ int32_t smem_ids[dispatch_smem_cap];
     const int tid = static_cast<int>(threadIdx.x);
     if (cfg.local_only == 0)
         run_p2p_barrier(peers, cfg.self, arena.local_epoch, arena.staged_rows,
@@ -361,7 +364,7 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
             rank_off[1] = rank_n[0];
         }
         __syncthreads();
-        const bool use_cache = rank_off[1] <= dispatch_smem_cap;
+        const bool use_cache = rank_off[1] <= smem_cap;
         const RankRange rr{
             cfg.self, tid, static_cast<int>(blockDim.x), rank_n[0], 0, cfg.base_expert, use_cache,
         };
@@ -388,7 +391,7 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
         rank_off[ep_ranks] = sum;
     }
     __syncthreads();
-    const bool use_cache = rank_off[ep_ranks] <= dispatch_smem_cap;
+    const bool use_cache = rank_off[ep_ranks] <= smem_cap;
     const int stride = static_cast<int>(blockDim.x) / ep_ranks;
     const int pr = tid / stride;
     const int ltid = tid % stride;
@@ -712,6 +715,23 @@ __global__ void combine_reduce(RankArena arena, uint4* out, CombineConfig cfg) {
     }
     out[dst_idx] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
 }
+cudaError_t ensure_dispatch_smem(size_t smem_bytes) {
+    static std::atomic<uint64_t> ready{0};
+    int dev = -1;
+    if (const auto e = cudaGetDevice(&dev); e != cudaSuccess)
+        return e;
+    const uint64_t bit = dev >= 0 && dev < 64 ? (uint64_t{1} << static_cast<unsigned>(dev)) : 0ULL;
+    if (bit != 0ULL && (ready.load(std::memory_order_acquire) & bit) != 0ULL)
+        return cudaSuccess;
+    if (const auto e = cudaFuncSetAttribute(barrier_plan_routed_dispatch,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(smem_bytes));
+        e != cudaSuccess)
+        return e;
+    if (bit != 0ULL)
+        ready.fetch_or(bit, std::memory_order_release);
+    return cudaSuccess;
+}
 }
 cudaError_t launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
                                    uint8_t* out_s, int32_t proj, int32_t shared, int32_t inter) {
@@ -766,7 +786,13 @@ cudaError_t launch_barrier_plan_gather(const PeerTable* peers, const RankArena* 
         return launch_pdl(gather_dispatched_tokens, dim3(gather_v8_blocks), dim3(gather_v8_threads),
                           stream, *peers, *arena);
     }
-    barrier_plan_routed_dispatch<<<1, 512, 0, stream>>>(*peers, *arena, bar, cfg);
+    const int smem_cap = cfg.local_only != 0 ? dispatch_local_smem_cap : dispatch_smem_cap;
+    const size_t smem_bytes = static_cast<size_t>(smem_cap) * sizeof(int32_t);
+    if (cfg.local_only == 0)
+        if (const auto e = ensure_dispatch_smem(smem_bytes); e != cudaSuccess)
+            return e;
+    barrier_plan_routed_dispatch<<<1, dispatch_threads, smem_bytes, stream>>>(*peers, *arena, bar,
+                                                                              cfg, smem_cap);
     if (const auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     return launch_pdl(gather_dispatched_tokens, dim3(gather_v8_blocks), dim3(gather_v8_threads),

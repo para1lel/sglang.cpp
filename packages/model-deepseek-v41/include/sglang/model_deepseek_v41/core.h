@@ -31,7 +31,9 @@ inline constexpr float rms_epsilon = 1e-20F;
 namespace detail {
 struct EngramHostTable;
 inline constexpr int32_t draft_layers = 3;
-inline constexpr std::array<int32_t, 12> kFusedBkts{0, 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64};
+inline constexpr std::array<int32_t, 15> kFusedBkts{
+    0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32, 48, 64,
+};
 inline constexpr std::array<int32_t, 10> kCtxBkts{8, 16, 24, 32, 48, 64, 96, 144, 256, 384};
 struct DraftMetaLayout {
     size_t act, dr, an, pos, sp, ho, total;

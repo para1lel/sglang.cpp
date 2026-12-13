@@ -35,6 +35,7 @@ struct DepOptions {
     int32_t mixed_prefill_cap = 0;
     int32_t max_decode_debt = -1;
     int32_t max_prefill_hold = -1;
+    int32_t single_rank_heavy_debt = 0;
 };
 struct SchedulerOptions {
     EngineConfig config{};

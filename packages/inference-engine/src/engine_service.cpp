@@ -54,6 +54,7 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         Spec{"--dep-mixed-prefill-cap", &o.dep.mixed_prefill_cap, 0, 32768},
         Spec{"--dep-max-decode-debt", &o.dep.max_decode_debt, 0, 6},
         Spec{"--dep-max-prefill-hold", &o.dep.max_prefill_hold, 0, 6},
+        Spec{"--dep-single-rank-heavy-debt", &o.dep.single_rank_heavy_debt, 0, 6},
     };
     for (int i = 1; i < argc; ++i) {
         const Sv raw(argv[i]);

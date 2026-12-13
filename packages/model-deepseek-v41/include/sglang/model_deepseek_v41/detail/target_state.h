@@ -156,6 +156,7 @@ struct TargetState {
                                   cudaGraphExec_t extra_exec = nullptr);
 };
 constexpr std::array target_graph_widths{
-    1, 2, 4, 6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 168, 192, 216, 240, 288, 336, 384,
+    1,  2,  4,  6,  12,  18,  24,  30,  36,  42,  48,  54,  60,  66,
+    72, 78, 84, 96, 120, 144, 168, 192, 216, 240, 288, 336, 384,
 };
 }

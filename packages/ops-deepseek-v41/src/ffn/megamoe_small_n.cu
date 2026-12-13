@@ -17,6 +17,7 @@ constexpr int kMaxExperts = 384;
 constexpr int kThreads = 192;
 constexpr int kSmallNMaxN = 384;
 constexpr int kSmallNLargeKMaxN = 64;
+constexpr int kSmallNTep2MaxN = 144;
 int32_t set_small_n_err(SglangErrorV1* err, const std::string& msg) noexcept {
     if (err != nullptr) {
         const size_t n = std::min(msg.size(), sizeof(err->message) - 1);
@@ -632,9 +633,11 @@ int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept 
     const int64_t avg_x16 =
         (static_cast<int64_t>(op.max_n) * top_k * 16) / static_cast<int64_t>(global_experts);
     if (op.k > 1024) {
-        if (op.experts != global_experts || op.max_n > kSmallNLargeKMaxN || avg_x16 > 24)
-            return 0;
-        return 1;
+        if (op.experts == global_experts)
+            return (op.max_n <= kSmallNLargeKMaxN && avg_x16 <= 24) ? 1 : 0;
+        if (op.experts * 2 == global_experts && op.max_n <= kSmallNTep2MaxN && avg_x16 <= 36)
+            return avg_x16 <= 14 ? 1 : 2;
+        return 0;
     }
     if (avg_x16 <= 48)
         return 1;

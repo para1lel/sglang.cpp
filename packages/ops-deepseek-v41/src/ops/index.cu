@@ -466,8 +466,8 @@ __global__ void order_pos_k(IndexPlan p) {
     for (auto i = i32(threadIdx.x); i < p.top_k; i += kThreads)
         out[i] = pos[i] == INT32_MAX ? -1 : pos[i];
 }
-constexpr int kClBlocks = 8, kClWarps = kThreads / 32, kRowsPerBlk = 49152, kClCapMini = 65536,
-              kClCapLow = kClBlocks * 24576, kClCap = kClBlocks * kRowsPerBlk, kSingleCap = 32768;
+constexpr int kClBlocks = 8, kClWarps = kThreads / 32, kRowsPerBlk = 73728, kClCapMini = 65536,
+              kClCapLow = kClBlocks * 24576, kClCap = kClBlocks * kRowsPerBlk, kSingleCap = 52224;
 constexpr u32 kMaskKey = 0x007fffffU, kPosInfKey = 0xff800000U, kNoDigit = 256;
 struct ClSel {
     i32t shards[kClWarps][kThreads], hist[kThreads];
@@ -581,7 +581,7 @@ bool config_single() {
     int max_smem = 0;
     if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
             cudaSuccess ||
-        max_smem < static_cast<int>(kSingleCap * sizeof(u32)) ||
+        max_smem < static_cast<int>((kSingleCap * sizeof(u32)) + sizeof(ClSel)) ||
         cudaFuncSetAttribute(select_single_k, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              kSingleCap * sizeof(u32)) != cudaSuccess)
         return false;
@@ -818,7 +818,7 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
                 auto hi = plan;
                 mi.max_visible = kClCapMini;
                 lo.max_visible = kClCapLow;
-                hi.max_visible = kClCap;
+                hi.max_visible = std::min(plan.max_visible, kClCap);
                 st = capture_route(
                     plan, stream, gd,
                     [&](cudaStream_t on) {

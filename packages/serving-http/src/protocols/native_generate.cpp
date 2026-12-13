@@ -393,13 +393,14 @@ OlReq parse_ol(const Socket& c, Sv body, bool chat) {
 Str ol_frame(bool chat, Sv text, bool done, Sv m, bool res = false,
              Opt<std::array<Sz, 3>> u = kNo) {
     const auto f = [&](Sz i) { return u ? JVal((*u)[i]) : JVal(nullptr); };
-    return jk("model", m, "created_at", utc_iso(true), "message",
-              j_if(chat, R(jk("role", "assistant", "content", text, "images", nullptr))),
-              "response", j_if(!chat, text), "done", done, "done_reason",
-              done ? JVal("stop") : JVal(nullptr), "context", j_if(res && !chat, nullptr),
-              "total_duration", j_if(res, f(0)), "load_duration", j_if(res, nullptr),
-              "prompt_eval_count", j_if(res, f(1)), "prompt_eval_duration", j_if(res, nullptr),
-              "eval_count", j_if(res, f(2)), "eval_duration", j_if(res, nullptr));
+    return jk(
+        "model", m, "created_at", utc_iso(true), "message",
+        j_if(chat, R(chat ? jk("role", "assistant", "content", text, "images", nullptr) : Str{})),
+        "response", j_if(!chat, text), "done", done, "done_reason",
+        done ? JVal("stop") : JVal(nullptr), "context", j_if(res && !chat, nullptr),
+        "total_duration", j_if(res, f(0)), "load_duration", j_if(res, nullptr), "prompt_eval_count",
+        j_if(res, f(1)), "prompt_eval_duration", j_if(res, nullptr), "eval_count", j_if(res, f(2)),
+        "eval_duration", j_if(res, nullptr));
 }
 
 Vec<BatchPrompt> build_ol_items(const Tok& tok, OlReq& q, BatchRequestId& id) {

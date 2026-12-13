@@ -411,7 +411,7 @@ __global__ void select_stream_k(IndexPlan p, bool blk) {
     }
     sort_and_store(sh, keep, out);
 }
-template <auto Kernel> bool ensure_stream_smem() {
+template <auto Kernel, bool NonPortable = false> bool ensure_stream_smem() {
     static std::atomic<uint64_t> ready{0};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess)
@@ -425,7 +425,9 @@ template <auto Kernel> bool ensure_stream_smem() {
             cudaSuccess ||
         max_smem < bytes ||
         cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess)
+            cudaSuccess ||
+        (NonPortable && cudaFuncSetAttribute(Kernel, cudaFuncAttributeNonPortableClusterSizeAllowed,
+                                             1) != cudaSuccess))
         return false;
     if (bit != 0)
         ready.fetch_or(bit, std::memory_order_release);
@@ -574,6 +576,9 @@ cudaError_t launch_stream_select(IndexPlan p, bool blk, cudaStream_t s) {
         if (p.rows < 48 && ensure_stream_smem<select_stream_cluster_k<8>>())
             return launch_pdl_select(select_stream_cluster_k<8>,
                                      dim3(static_cast<unsigned>(p.rows * 8)), smem, s, p, blk);
+        if (p.rows == 48 && ensure_stream_smem<select_stream_cluster_k<3>, true>())
+            return launch_pdl_select(select_stream_cluster_k<3>,
+                                     dim3(static_cast<unsigned>(p.rows * 3)), smem, s, p, blk);
         if (p.rows < 96 && ensure_stream_smem<select_stream_cluster_k<4>>())
             return launch_pdl_select(select_stream_cluster_k<4>,
                                      dim3(static_cast<unsigned>(p.rows * 4)), smem, s, p, blk);

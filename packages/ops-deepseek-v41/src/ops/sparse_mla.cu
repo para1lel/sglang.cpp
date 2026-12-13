@@ -116,7 +116,7 @@ template <int M> __device__ __forceinline__ void tmem_op(u32 col, void* p) {
 }
 constexpr u32 kH = 64, kD = 512, kBK = 64, kKvS = 3, kIxS = 4, kScS = 2, kTS = 32, kRope = 64,
               kGH = 8, kWB = 2, kCK = 512, kRGB = 2176, kQCol = 256, kSCol = 384, kEl = 32,
-              kSplitMax = 148, kFM = 0xFFFFFFFFU;
+              kSplitMax = 148, kMaxSp = 10, kFM = 0xFFFFFFFFU;
 constexpr i32 kDec = SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
 constexpr float kL2E = 1.4426950408889634074F, kPreSc = 0.04419417382415922F * 1.44269504F;
 template <bool IsFp4> struct KvFmt {
@@ -258,7 +258,7 @@ __device__ float2 load_query(const MlaParams& p, SharedBase& sh, const Job& j, u
         const u32 tile = (loc * 2) + (tid / 64);
         Bf16* dst = q + (sz{loc} * 64);
         u32 w = 0;
-        for (u32 i = 0; i < 4; ++i)
+        for (u32 i = 0; i < kEl / 8; ++i)
             *rc<Words256*>(dst + (sz{i} * 16)) =
                 act && hd < H ? ld_g256<S>(tok + (sz{tile} * 64) + (sz{i} * 16) + dep) : Words256{},
                                           w ^= *rc<const u32*>(dst + (sz{i} * 16) + 14);
@@ -588,14 +588,14 @@ __device__ void run_pre_gather(const MlaParams& p, SharedBase& s, const CUtensor
         const i32* r = p.indices + (sz{job.row} * p.top_k);
         for (u32 k = 0; k < job.blocks; ++k, ++blk) {
             int4 idx[4];
-            for (u32 i = 0; i < 4; ++i)
+            for (u32 i = 0; i < kEl / 8; ++i)
                 idx[i] =
                     (k * kBK) + (i * 16) + (w * 4) < job.length
                         ? __ldg(rc<const int4*>(r + (sz{k} * kBK) + (sz{i} * 16) + (sz{w} * 4)))
                         : int4{-1, -1, -1, -1};
             const uint2 kv = slot_of<kKvS>(blk);
             s.kv_empty[kv.x].wait(kv.y ^ 1U);
-            for (u32 i = 0; i < 4; ++i) {
+            for (u32 i = 0; i < kEl / 8; ++i) {
 #pragma unroll
                 for (u32 t = 0; t < kD / 64; ++t)
                     tma_gather4(
@@ -817,9 +817,13 @@ __global__ void __launch_bounds__(512, 1)
         else if (warpgroup_reg_dealloc<56>(), elect_one_sync() != 0U)
             run_pre_gather(p, sh, tma[0], warp - 4);
     }
+    if constexpr (S) {
+        __syncthreads();
+        asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+    }
 }
 template <u32 H>
-__device__ void comb_w(const MlaParams& p, uint2 rh, float (&w)[2][8], u32 (&ok)[2]) {
+__device__ void comb_w(const MlaParams& p, uint2 rh, float (&w)[2][kMaxSp], u32 (&ok)[2]) {
     const u32 tx = threadIdx.x;
     float m = -CUDART_INF_F;
     for (u32 s = 0; s < p.num_splits; ++s)
@@ -837,8 +841,9 @@ __device__ void comb_w(const MlaParams& p, uint2 rh, float (&w)[2][8], u32 (&ok)
 }
 template <u32 H>
 __global__ void __launch_bounds__(256) combine_kern(__grid_constant__ const MlaParams p) {
-    __shared__ float sw[2][8];
+    __shared__ float sw[2][kMaxSp];
     __shared__ u32 shas[2];
+    asm volatile("griddepcontrol.wait;" : : : "memory");
     if (threadIdx.x < 2)
         comb_w<H>(p, {blockIdx.x, blockIdx.y * 2}, sw, shas);
     __syncthreads();
@@ -876,7 +881,7 @@ __global__ void __launch_bounds__(256) combine_kern(__grid_constant__ const MlaP
                 (sz{hd / kGH} * 32))[(hd % kGH) + (dt * kGH)] = as<u8>(exp + 127);
 }
 constexpr sz kSplitO = sz{kSplitMax} * kH * kD, kSplitL = sz{kSplitMax} * kH;
-cudaError_t get_split_scratch(int dev, float*& po, float*& pl) {
+cudaError_t split_buf(int dev, float*& po, float*& pl) {
     static std::mutex mu;
     static std::array<std::unique_ptr<float, decltype([](float* p) { cudaFree(p); })>, 64> pool;
     if (dev < 0 || dev >= 64)
@@ -899,8 +904,7 @@ struct MlaTmaKey {
     u64 ptr, rows, meta;
     bool operator==(const MlaTmaKey&) const = default;
     sz operator()(const MlaTmaKey& k) const noexcept {
-        return as<sz>(k.ptr) ^ (k.rows + 0x9e3779b97f4a7c15ULL + (k.ptr << 6) + (k.ptr >> 2)) ^
-               k.meta;
+        return k.ptr ^ (k.rows + 0x9e3779b97f4a7c15ULL + (k.ptr << 6) + (k.ptr >> 2)) ^ k.meta;
     }
 };
 template <bool Bf, u32 W, u32 T> cudaError_t enc_tma(CUtensorMap& m, const void* p, u64 r) {
@@ -918,41 +922,38 @@ template <bool Bf, u32 W, u32 T> cudaError_t enc_tma(CUtensorMap& m, const void*
             Bf ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         return cudaErrorInvalidValue;
-    if (cache.size() >= 2048)
-        cache.clear();
-    return cache.emplace(key, m), cudaSuccess;
+    return (cache.size() >= 2048 ? cache.clear() : as<void>(0)), cache.emplace(key, m), cudaSuccess;
 }
 template <bool R, u32 H, bool S = false>
 cudaError_t run_mla(MlaParams p, const MlaTma& tma, i32 r, cudaStream_t s) {
-    constexpr sz smem = sizeof(Shared<R>);
     static std::atomic<u64> ready{0};
     int dev = 0;
     if (const auto e = cudaGetDevice(&dev); e != cudaSuccess)
         return e;
     if (const u64 bit = dev >= 0 && dev < 64 ? (u64{1} << as<unsigned>(dev)) : 0;
         bit == 0 || (ready.load(std::memory_order_acquire) & bit) == 0) {
-        if (const auto e = cudaFuncSetAttribute(mla_kern<R, H, S>,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        if (const auto e = cudaFuncSetAttribute(
+                mla_kern<R, H, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared<R>));
             e != cudaSuccess)
             return e;
         ready.fetch_or(bit, std::memory_order_release);
     }
-    if constexpr (S)
-        if (const auto e = get_split_scratch(dev, p.part_o, p.part_lse); e != cudaSuccess)
-            return e;
-    cudaLaunchAttribute attr{};
-    attr.id = cudaLaunchAttributeClusterDimension, attr.val.clusterDim = {1, 1, 1};
-    cudaLaunchConfig_t cfg{dim3(as<u32>(r) * (S ? p.num_splits : 1U)), 512, smem, s, &attr, 1};
-    if (const auto e = cudaLaunchKernelEx(&cfg, mla_kern<R, H, S>, p, tma); e != cudaSuccess)
+    if (const auto e = S ? split_buf(dev, p.part_o, p.part_lse) : cudaSuccess; e != cudaSuccess)
         return e;
-    return S ? (combine_kern<H><<<dim3(r, H / 2), 256, 0, s>>>(p), cudaGetLastError())
-             : cudaSuccess;
+    mla_kern<R, H, S><<<as<u32>(r) * (S ? p.num_splits : 1U), 512, sizeof(Shared<R>), s>>>(p, tma);
+    if (const auto e = cudaGetLastError(); e != cudaSuccess || !S)
+        return e;
+    cudaLaunchAttribute pdl{};
+    pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization,
+    pdl.val.programmaticStreamSerializationAllowed = 1;
+    const cudaLaunchConfig_t cfg{dim3(as<u32>(r), H / 2), 256, 0, s, &pdl, 1};
+    return cudaLaunchKernelEx(&cfg, combine_kern<H>, p);
 }
 template <bool R, u32 H, i32 Cap = 40>
 cudaError_t dispatch_h(MlaParams p, const MlaTma& t, i32 r, cudaStream_t s) {
     if constexpr (R)
         if (const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK),
-            l = std::min({nb, 8U, kSplitMax / as<u32>(std::clamp(r, 1, Cap))}),
+            l = std::min({nb, kMaxSp, kSplitMax / as<u32>(std::clamp(r, 1, Cap))}),
             b = (nb + l - 1) / l, sp = (nb + b - 1) / b;
             r > 0 && r <= Cap && nb >= 4 && sp > 1U)
             return p.num_splits = sp, run_mla<true, H, true>(p, t, r, s);
@@ -968,12 +969,11 @@ template <bool R> cudaError_t run_disp(MlaParams p, const MlaTma& t, int2 d, cud
 }
 }
 cudaError_t launch_mega_prefill(const MegaPrefill& l) noexcept {
-    if (l.b.rows <= 0 || l.b.kv_rows <= 0 || l.top_k <= 0 || l.top_k % 8 != 0)
-        return cudaErrorInvalidValue;
     MlaTma tma{};
     MlaParams p{};
-    if (const auto s = enc_tma<true, kD, 64>(tma[0], l.b.kv, l.b.kv_rows); s != cudaSuccess)
-        return s;
+    if (l.b.rows <= 0 || l.b.kv_rows <= 0 || l.top_k <= 0 || l.top_k % 8 != 0 ||
+        enc_tma<true, kD, 64>(tma[0], l.b.kv, l.b.kv_rows) != cudaSuccess)
+        return cudaErrorInvalidValue;
     p.query = as<const Bf16*>(l.b.query), p.indices = l.indices, p.lengths = l.lengths,
     p.sink = l.b.sink, p.rotary = l.b.rotary, p.output = l.b.output.values,
     p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = kPreSc, p.kv_rows = as<u32>(l.b.kv_rows);
@@ -983,11 +983,10 @@ cudaError_t launch_retained_mla(const RetainedMla& l) noexcept {
     const auto& pl = l.b.plan;
     MlaTma tma{};
     if (enc_tma<false, KvFmt<false>::kTW, KvFmt<false>::kRW>(
-            tma[0], l.win_rec, u64{as<u32>(l.lane_count)} * l.lane_records) != cudaSuccess ||
-        (pl.top_k != 0 &&
-         enc_tma<false, KvFmt<true>::kTW, KvFmt<true>::kRW>(
-             tma[1], pl.cache.global, u64{as<u32>(l.b.physical_pages)} * pl.cache.page_rows) !=
-             cudaSuccess))
+            tma[0], l.win_rec, as<u64>(l.lane_count) * l.lane_records) != cudaSuccess ||
+        (pl.top_k != 0 && enc_tma<false, KvFmt<true>::kTW, KvFmt<true>::kRW>(
+                              tma[1], pl.cache.global,
+                              as<u64>(l.b.physical_pages) * pl.cache.page_rows) != cudaSuccess))
         return cudaErrorInvalidValue;
     MlaParams p{};
     p.query = as<const Bf16*>(l.b.query), p.indices = l.win_ids, p.extra_indices = l.glob_ids,

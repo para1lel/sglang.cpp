@@ -336,7 +336,7 @@ bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressu
         return debt = 0, hold = 0, false;
     if (debt > 0)
         return hold = 0, true;
-    if (pressure.ready <= 0 || pressure.heavy >= 3 || dec_lanes < 36)
+    if (pressure.ready <= 0 || pressure.heavy >= 2 || dec_lanes < 36)
         return hold = 0, false;
     const int tier = static_cast<int>(dec_lanes >= 56) + static_cast<int>(dec_lanes >= 76);
     static constexpr std::array<int, 3> kLim1{3, 5, 6};

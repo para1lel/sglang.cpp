@@ -360,16 +360,42 @@ void mixed_pressure(PressureCase input, Location caller = Location::current()) {
 void pressure_boundaries() {
     mixed_pressure({{30000, 0, 0, 0}, 1, 2048, 1, 3});
     mixed_pressure({{30000, 1, 0, 0}, 1, 3072, 1, 1});
+    mixed_pressure({{30000, 2048, 0, 0}, 1, 3072, 1, 1});
+    mixed_pressure({{30000, 2049, 0, 0}, 2, 3072, 1, 0});
     mixed_pressure({{30000, 1, 1, 0}, 1, 3072, 1, 1});
-    mixed_pressure({{30000, 30000, 1, 0}, 2, 3072, 1, 1});
+    mixed_pressure({{30000, 30000, 1, 0}, 2, 3072, 1, 0});
     mixed_pressure({{30000, 30000, 30000, 0}, 3, 4096, 1, 0});
-    mixed_pressure({{30000, 1, 1, 30000}, 2, 3072, 1, 1});
+    mixed_pressure({{30000, 1, 1, 30000}, 2, 3072, 1, 0});
     mixed_pressure({{30000, 30000, 1, 30000}, 3, 4096, 1, 0});
     mixed_pressure({{30000, 30000, 30000, 30000}, 4, 4096, 1, 0});
     mixed_pressure({{30000, 2048, 2048, 0}, 1, 3072, 1, 1});
     mixed_pressure({{30000, 2049, 2049, 0}, 3, 4096, 1, 0});
     mixed_pressure({{1024, 1, 1, 0}, 0, 3072, 0, 1});
     mixed_pressure({{1025, 1, 1, 0}, 0, 3072, 1, 1});
+}
+struct HoldCase {
+    int decodes;
+    int hard_debt;
+    int light_holds;
+};
+void two_heavy_ranks(HoldCase input) {
+    const auto [decodes, hard_debt, light_holds] = input;
+    int debt = detail::dep_next_decode_debt({0, decodes, 2, 3072});
+    int hold = 0;
+    expect(debt == hard_debt, "Wrong debt after two heavy prefills");
+    for (int remaining = hard_debt; remaining > 0; --remaining) {
+        expect(detail::dep_decide_skip_prefill(4, decodes, {2, 2}, debt, hold),
+               "Two heavy ranks bypassed outstanding decode debt");
+        debt = detail::dep_next_decode_debt({debt, decodes, 0, 0});
+        expect(debt == remaining - 1, "Wrong decode-only repayment");
+    }
+    expect(!detail::dep_decide_skip_prefill(4, decodes, {2, 2}, debt, hold),
+           "Two heavy ranks incurred an extra hold after repaying debt");
+    for (int i = 0; i < light_holds; ++i)
+        expect(detail::dep_decide_skip_prefill(4, decodes, {3, 1}, debt, hold),
+               "Multiple light ranks bypassed the decode hold");
+    expect(!detail::dep_decide_skip_prefill(4, decodes, {3, 1}, debt, hold),
+           "Light ranks held longer than the decode tier permits");
 }
 void pacing_transitions() {
     struct Tier {
@@ -400,6 +426,9 @@ void pacing_transitions() {
         debt = detail::dep_next_decode_debt({debt, 20, 0, 0});
         expect(debt == remaining, "Decode-only wave did not repay one debt");
     }
+    two_heavy_ranks({36, 3, 1});
+    two_heavy_ranks({56, 4, 2});
+    two_heavy_ranks({76, 6, 3});
     expect(detail::dep_decide_skip_prefill(4, 36, {1, 1}, debt, hold), "Missing initial hold");
     expect(detail::dep_decide_skip_prefill(4, 56, {1, 1}, debt, hold), "Missing increased hold");
     expect(!detail::dep_decide_skip_prefill(4, 36, {2, 1}, debt, hold) && hold == 0,

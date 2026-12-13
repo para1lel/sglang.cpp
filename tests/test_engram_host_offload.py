@@ -46,6 +46,7 @@ LINK = [
 ]
 WRAPPED = (
     "cuDeviceGetAttribute",
+    "cuMemGetAllocationGranularity",
     "cuMemAddressReserve",
     "cuMemMap",
     "cuMemSetAccess",

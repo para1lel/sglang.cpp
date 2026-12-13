@@ -46,16 +46,31 @@ enum class Memory {
     low,
     cached,
     dirty,
+    migrated,
+    active_boundary,
+    active_short,
+    slab,
     after_map,
+    after_pack,
     malformed,
     missing,
+    missing_active,
+    duplicate_active,
+    wrong_node,
     overflow,
+    active_overflow,
+    file_overflow,
+    pending_overflow,
+    available_overflow,
     unavailable,
 };
 struct Observation {
     Path path = Path::vmm;
     int requested_node = -1;
     Memory memory = Memory::system;
+    std::string_view expected;
+    size_t alignment = huge_page;
+    bool checked_mapping = false, packed = false;
     int allocation_node = -1;
     bool read_global = false, read_node = false;
     bool advised = false, injected = false, pin_attempted = false, hidden_smaps = false;
@@ -95,28 +110,84 @@ void driver(CUresult result, const char* operation) {
     static_cast<void>(cuGetErrorName(result, &name));
     throw std::runtime_error(std::string(operation) + ": " + (name != nullptr ? name : "unknown"));
 }
-std::string node_info(int node, Memory memory) {
-    const auto prefix = "Node " + std::to_string(node) + " ";
-    std::string free = "67108864 kB";
-    std::string inactive = "0 kB";
-    if (memory == Memory::low)
-        free = "33558527 kB";
-    if (memory == Memory::after_map && observed().mapped)
-        free = "33554431 kB";
-    if (memory == Memory::cached || memory == Memory::dirty) {
-        free = "1048576 kB";
-        inactive = observed().path == Path::vmm ? "67108864 kB" : "33558528 kB";
-        if (memory == Memory::dirty)
-            inactive = "33554432 kB";
+constexpr size_t reserve_kib = 32UL << 20U;
+size_t required_kib(const Observation& s) {
+    const size_t pages = ((rows * stride) + s.alignment - 1) / s.alignment;
+    return reserve_kib + (pages * s.alignment / 1024);
+}
+struct NodeFields {
+    size_t free = 0, inactive = 0, active = 0, dirty = 0, writeback = 0;
+};
+NodeFields node_fields(Observation& s) {
+    constexpr size_t half_gib = 524288;
+    constexpr size_t maximum = std::numeric_limits<size_t>::max() / 1024;
+    const size_t required = required_kib(s);
+    switch (s.memory) {
+    case Memory::low:
+        return {required - 1, 0, 0, half_gib, half_gib};
+    case Memory::cached:
+        return {
+            2 * half_gib, s.path == Path::vmm ? 2 * reserve_kib : required, 0, half_gib, half_gib,
+        };
+    case Memory::dirty:
+        return {2 * half_gib, reserve_kib, 0, half_gib, half_gib};
+    case Memory::active_boundary:
+    case Memory::active_short: {
+        const auto shortfall = static_cast<size_t>(s.memory == Memory::active_short);
+        return {0, half_gib, (2 * required) + half_gib - shortfall, half_gib, half_gib};
     }
-    if (memory == Memory::malformed)
-        inactive = "67108864 MB";
-    if (memory == Memory::overflow)
-        inactive = "18014398509481984 kB";
-    auto text = prefix + "MemFree:    " + free + "\n" + prefix + "Inactive(file): " + inactive +
-                "\n" + prefix + "Dirty: 524288 kB\n";
-    if (memory != Memory::missing)
-        text += prefix + "Writeback: 524288 kB\n";
+    case Memory::slab:
+        return {.free = required - 1};
+    case Memory::after_map:
+        return {.free = s.mapped ? reserve_kib - 1 : required};
+    case Memory::migrated:
+    case Memory::after_pack: {
+        if (!s.mapped && !s.registered)
+            return {.inactive = 2 * reserve_kib};
+        if (!s.checked_mapping) {
+            s.checked_mapping = true;
+            return {.inactive = 2 * reserve_kib};
+        }
+        const auto* data =
+            s.mapped ? reinterpret_cast<const char*>(s.base) : static_cast<const char*>(s.host);
+        require(std::string_view(data, s.expected.size()) == s.expected,
+                "file cache migration did not follow a complete pack");
+        s.packed = true;
+        return {.active = (2 * reserve_kib) - static_cast<size_t>(s.memory == Memory::after_pack)};
+    }
+    case Memory::overflow:
+        return {.inactive = maximum + 1};
+    case Memory::active_overflow:
+        return {.active = maximum + 1};
+    case Memory::file_overflow:
+        return {.inactive = maximum, .active = 1};
+    case Memory::pending_overflow:
+        return {.free = required, .dirty = maximum, .writeback = 1};
+    case Memory::available_overflow:
+        return {.free = maximum, .active = 2};
+    default:
+        return {.free = 2 * reserve_kib};
+    }
+}
+std::string node_info(Observation& s) {
+    const int node = s.memory == Memory::wrong_node ? unavailable_node : s.allocation_node;
+    const auto prefix = "Node " + std::to_string(node) + " ";
+    const auto line = [&](const char* key, size_t value) {
+        return prefix + key + ": " + std::to_string(value) + " kB\n";
+    };
+    const auto fields = node_fields(s);
+    auto text = line("MemFree", fields.free);
+    text += s.memory == Memory::malformed ? prefix + "Inactive(file): 67108864 MB\n"
+                                          : line("Inactive(file)", fields.inactive);
+    if (s.memory != Memory::missing_active)
+        text += line("Active(file)", fields.active);
+    if (s.memory == Memory::duplicate_active)
+        text += line("Active(file)", fields.active);
+    text += line("Dirty", fields.dirty);
+    if (s.memory != Memory::missing)
+        text += line("Writeback", fields.writeback);
+    if (s.memory == Memory::slab)
+        text += line("SReclaimable", reserve_kib) + line("KReclaimable", 2 * reserve_kib);
     return text;
 }
 }
@@ -125,6 +196,9 @@ extern "C" {
 using Open = std::filebuf*(std::filebuf*, const char*, std::ios::openmode);
 Open real_open asm("__real__ZNSt13basic_filebufIcSt11char_traitsIcEE4openEPKcSt13_Ios_Openmode");
 Open open_file asm("__wrap__ZNSt13basic_filebufIcSt11char_traitsIcEE4openEPKcSt13_Ios_Openmode");
+using GranularityLookup = decltype(cuMemGetAllocationGranularity);
+GranularityLookup real_granularity asm("__real_cuMemGetAllocationGranularity");
+GranularityLookup get_granularity asm("__wrap_cuMemGetAllocationGranularity");
 decltype(cuMemAddressReserve) real_reserve asm("__real_cuMemAddressReserve");
 decltype(cuMemAddressReserve) reserve_address asm("__wrap_cuMemAddressReserve");
 decltype(cuDeviceGetAttribute) real_attribute asm("__real_cuDeviceGetAttribute");
@@ -166,15 +240,19 @@ std::filebuf* open_file(std::filebuf* file, const char* name, std::ios::openmode
     std::string text;
     if (path == "/proc/meminfo") {
         s.read_global = true;
-        text = s.memory == Memory::low_global ? "MemAvailable: 33558527 kB\n"
-                                              : "MemAvailable: 268435456 kB\n";
+        size_t available = 268435456;
+        if (s.memory == Memory::low_global)
+            available = required_kib(s) - 1;
+        if (s.memory == Memory::active_boundary)
+            available = required_kib(s);
+        text = "MemAvailable: " + std::to_string(available) + " kB\n";
     } else {
         require(path == std::string(nodes) + std::to_string(s.allocation_node) + "/meminfo",
                 "read headroom for the wrong NUMA node");
         s.read_node = true;
         if (s.memory == Memory::unavailable)
             return nullptr;
-        text = node_info(s.allocation_node, s.memory);
+        text = node_info(s);
     }
     const std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), std::fclose);
     require(input && std::fwrite(text.data(), 1, text.size(), input.get()) == text.size() &&
@@ -200,6 +278,14 @@ CUresult get_attribute(int* value, CUdevice_attribute attr, CUdevice device) {
         return CUDA_SUCCESS;
     }
     return real_attribute(value, attr, device);
+}
+CUresult get_granularity(size_t* granularity, const CUmemAllocationProp* prop,
+                         CUmemAllocationGranularity_flags option) {
+    const auto result = real_granularity(granularity, prop, option);
+    if (result == CUDA_SUCCESS && option == CU_MEM_ALLOC_GRANULARITY_MINIMUM &&
+        observed().path == Path::vmm)
+        observed().alignment = std::max(huge_page, *granularity);
+    return result;
 }
 CUresult reserve_address(CUdeviceptr* ptr, size_t size, size_t alignment, CUdeviceptr address,
                          unsigned long long flags) {
@@ -520,8 +606,10 @@ void check_deferred() {
 }
 void shared_release(Path path, std::string_view expected, bool defer, int node = -1,
                     Memory memory = Memory::system) {
-    observed() = {.path = path, .requested_node = node, .memory = memory};
+    observed() = {.path = path, .requested_node = node, .memory = memory, .expected = expected};
     auto owner = load(expected);
+    if (memory == Memory::migrated)
+        require(observed().packed, "missing headroom check after file cache migration");
     if (memory != Memory::system)
         require(observed().read_global && observed().read_node == (node != unavailable_node),
                 "wrong headroom checks for the selected memory policy");
@@ -563,9 +651,38 @@ void shared_release(Path path, std::string_view expected, bool defer, int node =
         check_deferred();
     check_released();
 }
+void check_pressure(std::string_view message, const Observation& s) {
+    const bool mapped = s.memory == Memory::after_map || s.memory == Memory::after_pack;
+    const size_t remaining = mapped ? 0 : (required_kib(s) - reserve_kib) * 1024;
+    const char* phase = s.path == Path::fallback ? "prefault" : "vmm_reserve";
+    if (mapped)
+        phase = s.memory == Memory::after_pack ? "after_pack" : "before_pack";
+    const size_t global = s.memory == Memory::low_global ? required_kib(s) - 1 : 268435456;
+    require(message.contains(std::string("phase=") + phase) &&
+                message.contains("node=" + std::to_string(s.allocation_node)) &&
+                message.contains("remaining_bytes=" + std::to_string(remaining)) &&
+                message.contains("MemAvailable=" + std::to_string(global)),
+            "wrong memory pressure context");
+    if (s.memory == Memory::active_short) {
+        const size_t active = (2 * required_kib(s)) + 524287;
+        require(message.contains("MemFree=0 ") && message.contains("Inactive(file)=524288 ") &&
+                    message.contains("Active(file)=" + std::to_string(active)) &&
+                    message.contains("Dirty=524288 ") && message.contains("Writeback=524288 ") &&
+                    message.contains("available_kib=" + std::to_string(required_kib(s) - 1)),
+                "wrong dirty file cache accounting in pressure diagnostic");
+    }
+    if (s.memory == Memory::after_pack)
+        require(s.packed && message.contains("available_kib=33554431"),
+                "missing post-pack pressure observation");
+}
 void refused_memory(std::string_view expected, Memory memory, int node = -1) {
     auto& s = observed();
-    s = {.path = node < 0 ? Path::vmm : Path::fallback, .requested_node = node, .memory = memory};
+    s = {
+        .path = node < 0 ? Path::vmm : Path::fallback,
+        .requested_node = node,
+        .memory = memory,
+        .expected = expected,
+    };
     try {
         static_cast<void>(load(expected));
     } catch (const std::runtime_error& error) {
@@ -573,12 +690,16 @@ void refused_memory(std::string_view expected, Memory memory, int node = -1) {
         const bool global = memory == Memory::low_global;
         const auto id = std::to_string(s.allocation_node);
         const auto field = global ? "MemAvailable" : "NUMA node " + id;
-        const bool shortage = global || memory == Memory::low || memory == Memory::dirty ||
-                              memory == Memory::after_map;
+        const bool mapped = memory == Memory::after_map || memory == Memory::after_pack;
+        const bool shortage = global || mapped || memory == Memory::low ||
+                              memory == Memory::dirty || memory == Memory::active_short ||
+                              memory == Memory::slab;
         require(s.read_global && (global || s.read_node) && message.contains(field) &&
                     message.contains(shortage ? "32 GiB spare" : "Cannot verify"),
                 "wrong memory rejection");
-        require((s.base != 0) == (memory == Memory::after_map) && !s.pin_attempted &&
+        if (shortage)
+            check_pressure(message, s);
+        require((s.base != 0) == (mapped && node < 0) && s.pin_attempted == (mapped && node >= 0) &&
                     s.denied == (node >= 0),
                 "rejected memory at the wrong allocation boundary");
         check_released();
@@ -615,6 +736,7 @@ void allowed_nodes(std::string_view expected) {
             continue;
         }
         refused_memory(expected, Memory::low, static_cast<int>(node));
+        refused_memory(expected, Memory::after_pack, static_cast<int>(node));
         shared_release(Path::fallback, expected, false, static_cast<int>(node), Memory::cached);
         ++tested;
     }
@@ -651,12 +773,30 @@ int main(int argc, char* const* argv) {
         }
         shared_release(Path::advice_failure, expected, false);
         constexpr std::array rejected{
-            Memory::low_global, Memory::low,     Memory::dirty,    Memory::after_map,
-            Memory::malformed,  Memory::missing, Memory::overflow, Memory::unavailable,
+            Memory::low_global,
+            Memory::low,
+            Memory::dirty,
+            Memory::active_short,
+            Memory::slab,
+            Memory::after_map,
+            Memory::after_pack,
+            Memory::malformed,
+            Memory::missing,
+            Memory::missing_active,
+            Memory::duplicate_active,
+            Memory::wrong_node,
+            Memory::overflow,
+            Memory::active_overflow,
+            Memory::file_overflow,
+            Memory::pending_overflow,
+            Memory::available_overflow,
+            Memory::unavailable,
         };
         for (const auto memory : rejected)
             refused_memory(expected, memory);
         shared_release(Path::vmm, expected, false, -1, Memory::cached);
+        shared_release(Path::vmm, expected, false, -1, Memory::active_boundary);
+        shared_release(Path::vmm, expected, false, -1, Memory::migrated);
         shared_release(Path::fallback, expected, false, unavailable_node, Memory::low);
         allowed_nodes(expected);
         partial_setup(expected);

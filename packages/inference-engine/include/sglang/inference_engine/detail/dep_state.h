@@ -6,7 +6,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <list>
 #include <memory>
@@ -14,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 namespace sglang::engine::detail {
 inline constexpr int kDepRanks = SGLANG_MODEL_DEP_RANKS_V2;
@@ -29,6 +29,36 @@ struct JobSignal {
     std::mutex mu;
     std::condition_variable cv;
 };
+class StepNotifier {
+  public:
+    StepNotifier();
+    ~StepNotifier();
+    StepNotifier(const StepNotifier&) = delete;
+    StepNotifier& operator=(const StepNotifier&) = delete;
+    StepNotifier(StepNotifier&&) = delete;
+    StepNotifier& operator=(StepNotifier&&) = delete;
+    void notify_batch(std::vector<std::shared_ptr<JobSignal>>& sigs);
+
+  private:
+    void run();
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::shared_ptr<JobSignal>> queue_;
+    bool stopping_ = false;
+    std::jthread worker_;
+};
+struct DepStepQueue {
+    static constexpr int kCap = 4;
+    std::array<DepStep, kCap> slots{};
+    int head = 0;
+    int count = 0;
+    bool empty() const noexcept;
+    std::size_t size() const noexcept;
+    DepStep& front() noexcept;
+    void push_back(DepStep&& s) noexcept;
+    void pop_front() noexcept;
+    void clear() noexcept;
+};
 struct DepJob {
     DepJob(std::uint64_t id, EnginePrompt p, int draft, bool h, std::shared_ptr<JobSignal> s);
     bool aborted() const;
@@ -38,6 +68,7 @@ struct DepJob {
     void mark_cancelled() noexcept;
     void mark_admitted(int h);
     void push_step(DepStep&& s);
+    void push_step_quiet(DepStep&& s);
     void set_fin(FinishReason f, bool ret, bool clr = false);
     void set_err(std::exception_ptr e, bool clr = false);
     EnginePrompt in;
@@ -51,7 +82,7 @@ struct DepJob {
     SglangModelDepAdmitV2 dep_admit{0, 0, 0, -1, {{-1, 0}, {-1, 0}}};
     std::array<int, SGLANG_MODEL_DEP_CAPTURES_V2> mends{};
     std::vector<int> hist;
-    std::deque<DepStep> pending;
+    DepStepQueue pending;
     std::atomic<int> pending_count{0};
     std::atomic<bool> staging_cancelled{false};
     std::optional<FinishReason> fin;
@@ -103,7 +134,7 @@ struct DepRank {
 struct DepWave {
     explicit DepWave(int n);
     void add(int r, const DepJob& j, int ph, int end);
-    std::array<std::array<SglangModelDepLanePlanV2, kMaxDepLanes>, kDepRanks> lanes{};
+    std::array<std::array<SglangModelDepLanePlanV2, kMaxDepLanes>, kDepRanks> lanes;
     DepPlans plans{};
     std::array<int, kDepRanks> rows{};
     int rank_count = kDepRanks;
@@ -117,6 +148,7 @@ struct DebtInput {
     int pre_ranks;
     int max_pre_rows;
     int dp_ranks = 4;
+    int max_decode_debt = -1;
 };
 struct PrefillPressure {
     int ready = 0;
@@ -139,5 +171,5 @@ DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;
 std::pair<int, int> dep_planned_prefill_stats(const DepWave& w) noexcept;
 int dep_next_decode_debt(DebtInput d) noexcept;
 bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
-                             int& hold) noexcept;
+                             int& hold, int max_hold = -1) noexcept;
 }

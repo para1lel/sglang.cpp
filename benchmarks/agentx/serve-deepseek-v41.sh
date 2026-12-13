@@ -79,7 +79,7 @@ configure_topology() {
             dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
             dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-32768}
             default_devices=0,1,2,3,4,5,6,7
-            default_server_cpus=0-79
+            default_server_cpus=0-31,48-79
             topology_extra=(--lmcache-dram-gb "${AGENTX_LMCACHE_DRAM_GB:-512}"
                 --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}")
             ;;
@@ -91,6 +91,12 @@ configure_topology() {
     esac
     if [[ -n ${AGENTX_DEP_MIXED_PREFILL_CAP:-} ]]; then
         topology_extra+=(--dep-mixed-prefill-cap "$AGENTX_DEP_MIXED_PREFILL_CAP")
+    fi
+    if [[ -n ${AGENTX_DEP_MAX_DECODE_DEBT:-} ]]; then
+        topology_extra+=(--dep-max-decode-debt "$AGENTX_DEP_MAX_DECODE_DEBT")
+    fi
+    if [[ -n ${AGENTX_DEP_MAX_PREFILL_HOLD:-} ]]; then
+        topology_extra+=(--dep-max-prefill-hold "$AGENTX_DEP_MAX_PREFILL_HOLD")
     fi
 }
 
@@ -370,12 +376,14 @@ parse_native_args() {
                 native_extra+=("$1")
                 shift
                 ;;
-            --lmcache-dram-gb|--lmcache-io-threads|--dep-mixed-prefill-cap)
+            --lmcache-dram-gb|--lmcache-io-threads|--dep-mixed-prefill-cap|\
+            --dep-max-decode-debt|--dep-max-prefill-hold)
                 [[ $# -ge 2 ]] || usage
                 native_extra+=("$1" "$2")
                 shift 2
                 ;;
-            --lmcache-dram-gb=*|--lmcache-io-threads=*|--dep-mixed-prefill-cap=*)
+            --lmcache-dram-gb=*|--lmcache-io-threads=*|--dep-mixed-prefill-cap=*|\
+            --dep-max-decode-debt=*|--dep-max-prefill-hold=*)
                 native_extra+=("$1")
                 shift
                 ;;

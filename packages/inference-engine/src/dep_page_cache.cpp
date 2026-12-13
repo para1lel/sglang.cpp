@@ -1,11 +1,15 @@
 #include "sglang/inference_engine/dep_page_cache.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <numeric>
 #include <set>
 #include <string>
 #include <unordered_map>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    #include <immintrin.h>
+#endif
 namespace sglang::engine::cache {
 namespace {
 using Sv = std::string_view;
@@ -30,6 +34,70 @@ constexpr std::array<uint32_t, 64> kShaK{
 constexpr uint32_t rotr32(uint32_t x, unsigned n) noexcept {
     return (x >> n) | (x << (32U - n));
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sha,sse4.1"))) __m128i sha_add32(__m128i a, __m128i b) noexcept {
+    auto va = std::bit_cast<std::array<uint32_t, 4>>(a);
+    const auto vb = std::bit_cast<std::array<uint32_t, 4>>(b);
+    for (int i = 0; i < 4; ++i)
+        va[i] += vb[i];
+    return std::bit_cast<__m128i>(va);
+}
+__attribute__((target("sha,sse4.1"))) __m128i sha_load_w(const uint8_t* blk, int off,
+                                                         __m128i shuf) noexcept {
+    return _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + off)), shuf);
+}
+__attribute__((target("sha,sse4.1"))) void sha_rounds4(__m128i& abef, __m128i& cdgh, __m128i msg,
+                                                       int ki) noexcept {
+    const __m128i wk =
+        sha_add32(msg, _mm_loadu_si128(reinterpret_cast<const __m128i*>(kShaK.data() + ki)));
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0E));
+}
+__attribute__((target("sha,sse4.1"))) __m128i sha_next_msg(__m128i m0, __m128i m1, __m128i m2,
+                                                           __m128i m3) noexcept {
+    m0 = _mm_sha256msg1_epu32(m0, m1);
+    m0 = sha_add32(m0, _mm_alignr_epi8(m3, m2, 4));
+    return _mm_sha256msg2_epu32(m0, m3);
+}
+__attribute__((target("sha,sse4.1"))) void sha256_compress_ni(std::array<uint32_t, 8>& state,
+                                                              const uint8_t* blk) noexcept {
+    const __m128i shuf = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data()));
+    const __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data() + 4));
+    __m128i abef = _mm_unpackhi_epi64(_mm_shuffle_epi32(s1, 0x1B), _mm_shuffle_epi32(s0, 0x1B));
+    __m128i cdgh = _mm_unpacklo_epi64(_mm_shuffle_epi32(s1, 0x1B), _mm_shuffle_epi32(s0, 0x1B));
+    const __m128i abef_save = abef;
+    const __m128i cdgh_save = cdgh;
+    __m128i m0 = sha_load_w(blk, 0, shuf);
+    __m128i m1 = sha_load_w(blk, 16, shuf);
+    __m128i m2 = sha_load_w(blk, 32, shuf);
+    __m128i m3 = sha_load_w(blk, 48, shuf);
+    sha_rounds4(abef, cdgh, m0, 0);
+    sha_rounds4(abef, cdgh, m1, 4);
+    sha_rounds4(abef, cdgh, m2, 8);
+    sha_rounds4(abef, cdgh, m3, 12);
+    for (int k = 16; k < 64; k += 16) {
+        m0 = sha_next_msg(m0, m1, m2, m3);
+        sha_rounds4(abef, cdgh, m0, k);
+        m1 = sha_next_msg(m1, m2, m3, m0);
+        sha_rounds4(abef, cdgh, m1, k + 4);
+        m2 = sha_next_msg(m2, m3, m0, m1);
+        sha_rounds4(abef, cdgh, m2, k + 8);
+        m3 = sha_next_msg(m3, m0, m1, m2);
+        sha_rounds4(abef, cdgh, m3, k + 12);
+    }
+    abef = sha_add32(abef, abef_save);
+    cdgh = sha_add32(cdgh, cdgh_save);
+    const __m128i out0 = _mm_shuffle_epi32(_mm_unpackhi_epi64(cdgh, abef), 0x1B);
+    const __m128i out1 = _mm_shuffle_epi32(_mm_unpacklo_epi64(cdgh, abef), 0x1B);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()), out0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4), out1);
+}
+bool has_sha_ni() noexcept {
+    static const bool supported = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+    return supported;
+}
+#endif
 struct Sha256 {
     std::array<uint32_t, 8> state{
         0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
@@ -38,7 +106,7 @@ struct Sha256 {
     std::array<uint8_t, 64> buf{};
     std::size_t buf_len = 0;
     uint64_t total_bytes = 0;
-    void compress(const uint8_t* blk) noexcept {
+    void compress_scalar(const uint8_t* blk) noexcept {
         std::array<uint32_t, 64> w{};
         for (std::size_t i = 0; i < 16; ++i)
             w[i] = (static_cast<uint32_t>(blk[i * 4]) << 24U) |
@@ -69,6 +137,15 @@ struct Sha256 {
         }
         state[0] += a, state[1] += b, state[2] += c, state[3] += d;
         state[4] += e, state[5] += f, state[6] += g, state[7] += h;
+    }
+    void compress(const uint8_t* blk) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (has_sha_ni()) {
+            sha256_compress_ni(state, blk);
+            return;
+        }
+#endif
+        compress_scalar(blk);
     }
     void update(const uint8_t* data, std::size_t len) noexcept {
         total_bytes += len;
@@ -107,6 +184,10 @@ struct Sha256 {
             update(reinterpret_cast<const uint8_t*>(s.data()), s.size());
     }
     void update_tokens(Toks toks) noexcept {
+        if constexpr (std::endian::native == std::endian::little && sizeof(int) == 4) {
+            update(reinterpret_cast<const uint8_t*>(toks.data()), toks.size() * 4);
+            return;
+        }
         std::array<uint8_t, static_cast<std::size_t>(kTok) * 4> raw{};
         for (std::size_t i = 0; i < toks.size(); ++i) {
             const auto v = static_cast<uint32_t>(toks[i]);
@@ -483,6 +564,19 @@ void DepPageCache::compute_suffix_keys(DepPrefix base, Toks toks, Sv salt, int s
         cur = idx == 0 ? hash_page0({d.cache_identity, salt}, slice) : hash_next_page(cur, slice);
         if (idx >= start_page)
             out_keys.push_back(cur);
+    }
+}
+void DepPageCache::extend_suffix_keys(const SglangKvKeyV1& prev_key, Toks toks, int start_page,
+                                      int page_count, std::vector<SglangKvKeyV1>& out_keys) {
+    if (page_count <= 0)
+        return;
+    SglangKvKeyV1 cur = prev_key;
+    out_keys.reserve(out_keys.size() + static_cast<std::size_t>(page_count));
+    const int end_page = start_page + page_count;
+    for (int idx = start_page; idx < end_page; ++idx) {
+        const auto slice = toks.subspan(static_cast<std::size_t>(idx) * kTok, kTok);
+        cur = hash_next_page(cur, slice);
+        out_keys.push_back(cur);
     }
 }
 DepPrefix DepPageCache::install_external_pages(DepPrefix base, Toks toks, Sv salt,

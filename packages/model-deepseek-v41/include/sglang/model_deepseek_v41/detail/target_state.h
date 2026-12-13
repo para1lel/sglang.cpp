@@ -1,4 +1,5 @@
 #pragma once
+#include "sglang/model_deepseek_v41/detail/rank_pool.h"
 #include "sglang/model_deepseek_v41/detail/target_cleanup.h"
 #include "sglang/model_deepseek_v41/runtime.h"
 #include <array>
@@ -127,6 +128,7 @@ struct TargetState {
     SglangGpuMnnvlHandlesV2 mnnvl{};
     TargetForwardPrep prep{};
     std::shared_ptr<KvTransferPool> kv_xfer;
+    std::unique_ptr<RankLaunchPool> pool;
     void synchronize() const;
     void query_mnnvl_handles();
     bool can_fuse_ar_mhc(int32_t n) const noexcept;

@@ -586,8 +586,10 @@ void TargetAttention::reserve_workspace(i32 rows, cudaStream_t stream) {
             fast_prefill_tile_bytes = fast_sparse_prefill_workspace(pwide);
     reserve_attention_buffers(*this), reset_plan(plan);
     const auto l = packed_layout(cap);
+    const sz packed_bytes = l.pages + (lanes * pages * 4);
     plan.packed_row_cap = cap;
-    plan.packed_dev.reserve(device, l.pages + (lanes * pages * 4));
+    plan.packed_dev.reserve(device, packed_bytes);
+    staging.reserve({device, packed_bytes});
     plan.commit_dev.reserve(device, align16(wins * 4) + align16(wins * 8) + align16(lanes * 4) +
                                         align16(lanes * 8));
     upper.packed_row_cap = cap;

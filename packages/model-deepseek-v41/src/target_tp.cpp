@@ -138,6 +138,10 @@ bool fill_tp_commit_host(const TargetAttention& att, std::span<const i32> ends, 
     }
     return true;
 }
+template <class F> void par_ranks(const RankLaunchPool* pool, int world, const F& fn) {
+    RankLaunchPool::dispatch(
+        pool, world, [](int r, const void* p) { (*static_cast<const F*>(p))(r); }, &fn);
+}
 }
 void TargetState::query_mnnvl_handles() {
     mnnvl = {};
@@ -182,7 +186,7 @@ bool TargetState::try_tp_ar_ffn_prep(i32 l, i32 n, const SglangGpuCaptureV2* cap
     for (int r = 0; r < world_size; ++r)
         if (ranks[r]->layers[l].ffn.packed == nullptr)
             return false;
-    for (int r = 0; r < world_size; ++r) {
+    par_ranks(pool.get(), world_size, [&](int r) {
         auto& sr = *ranks[r];
         const DeviceGuard gr(sr.dev);
         if (!mhc_ar_shifted_post(sr.layers[l].ffn,
@@ -196,7 +200,7 @@ bool TargetState::try_tp_ar_ffn_prep(i32 l, i32 n, const SglangGpuCaptureV2* cap
                                  },
                                  sr.work.out.data(), sr.work.res.data(), mnnvl, r))
             throw std::logic_error("Unexpected fused AR+mHC FFN failure");
-    }
+    });
     if (cap != nullptr && cap->record != nullptr)
         cap->record(cap->ctx, 0);
     return true;
@@ -207,7 +211,7 @@ bool TargetState::try_tp_ar_attn_prep(i32 l, i32 n, const SglangGpuCaptureV2* ca
     for (int r = 0; r < world_size; ++r)
         if (ranks[r]->layers[l].attention.packed == nullptr)
             return false;
-    for (int r = 0; r < world_size; ++r) {
+    par_ranks(pool.get(), world_size, [&](int r) {
         auto& sr = *ranks[r];
         const DeviceGuard gr(sr.dev);
         if (!mhc_ar_shifted_post(sr.layers[l].attention,
@@ -221,7 +225,7 @@ bool TargetState::try_tp_ar_attn_prep(i32 l, i32 n, const SglangGpuCaptureV2* ca
                                  },
                                  sr.work.out.data(), sr.work.res.data(), mnnvl, r))
             throw std::logic_error("Unexpected fused AR+mHC attention failure");
-    }
+    });
     if (cap != nullptr && cap->record != nullptr)
         cap->record(cap->ctx, 0);
     return true;
@@ -400,12 +404,12 @@ void TargetState::run_tp_eager_layers(const TargetForwardPrep& p) const {
         if (pending_ffn_ar) {
             if (!try_tp_ar_attn_prep(l, pre_n, nullptr))
                 throw std::logic_error("Deferred eager fused AR+mHC attention unavailable");
-            for (int r = 0; r < world_size; ++r) {
+            par_ranks(pool.get(), world_size, [&](int r) {
                 const DeviceGuard g(ranks[r]->dev);
                 ranks[r]->attn.forward_layer(l,
                                              {ranks[r]->work.in.data(), ranks[r]->work.out.data()},
                                              ranks[r]->stream.get(), p.ret_dec[0]);
-            }
+            });
             pending_ffn_ar = false;
         } else {
             const bool fp = l > 0 && target_can_fuse_ffn_post({
@@ -414,17 +418,17 @@ void TargetState::run_tp_eager_layers(const TargetForwardPrep& p) const {
                                          p.brows[0] != 0,
                                          ranks[0]->draft != nullptr,
                                      });
-            for (int r = 0; r < world_size; ++r) {
+            par_ranks(pool.get(), world_size, [&](int r) {
                 const DeviceGuard g(ranks[r]->dev);
                 ranks[r]->forward_attn(l, pre_n, p.brows[0] != 0, p.ret_dec[0], fp);
-            }
+            });
         }
         const auto post_n = std::max(p.brows[0], ranks[0]->rows);
         const bool fused_ffn = try_tp_ar_ffn_prep(l, post_n, nullptr);
         if (!fused_ffn)
             tp_allreduce(post_n, nullptr);
         std::array<FfnRank, kMaxRanks> ffn{};
-        for (int r = 0; r < world_size; ++r) {
+        par_ranks(pool.get(), world_size, [&](int r) {
             auto& s = *ranks[r];
             const DeviceGuard g(s.dev);
             if (!fused_ffn)
@@ -440,7 +444,7 @@ void TargetState::run_tp_eager_layers(const TargetForwardPrep& p) const {
                 s.has_img ? ptr<uint16_t>(s.img_rows) : nullptr,
                 l < kUpper ? as<int>(s.work.out.size() / kRow) : 0,
             };
-        }
+        });
         mega_ffn->forward(l, std::span(ffn).first(as<sz>(world_size)));
         const bool fuse_next =
             target_can_fuse_ffn_post({l, post_n, p.brows[0] != 0, ranks[0]->draft != nullptr});
@@ -452,12 +456,12 @@ void TargetState::run_tp_eager_layers(const TargetForwardPrep& p) const {
         tp_allreduce(post_n, nullptr);
         if (!fuse_next) {
             const bool solo = l + 1 == 1 || l + 1 == 14 || l + 1 == kLayers;
-            for (int r = 0; r < world_size; ++r) {
+            par_ranks(pool.get(), world_size, [&](int r) {
                 const auto& s = *ranks[r];
                 const DeviceGuard g(s.dev);
                 ck(mhc_post(s.work.out.data(), s.work.res.data(), ptr<float>(s.work.fmix),
                             s.work.res.data(), post_n, kH, s.stream.get(), solo));
-            }
+            });
         }
     }
 }
@@ -470,7 +474,7 @@ float* TargetState::launch_tp_logits(std::span<const i32> sel,
         return nullptr;
     VocabShards sh{};
     sh.num_shards = world_size;
-    for (int r = 0; r < world_size; ++r) {
+    par_ranks(pool.get(), world_size, [&](int r) {
         auto& sr = *ranks[r];
         if (r > 0) {
             const DeviceGuard gr(sr.dev);
@@ -482,7 +486,7 @@ float* TargetState::launch_tp_logits(std::span<const i32> sel,
             const DeviceGuard gr(sr.dev);
             ck(cudaEventRecord(sr.ev_vocab, sr.stream.get()));
         }
-    }
+    });
     const DeviceGuard g0(r0.dev);
     for (int r = 1; r < world_size; ++r)
         ck(cudaStreamWaitEvent(r0.stream.get(), ranks[r]->ev_vocab, 0));
@@ -513,12 +517,12 @@ void TargetState::prepare_tp_attention(const TargetAttentionSpec& b, bool pure_g
         p.ret_dec.fill(!b.has_images && n > 0 && n <= ranks[0]->attn.retained_workspace_rows &&
                        ranks[0]->attn.can_replay_retained_decode(n, as<sz>(n), b.lanes));
     }
-    for (int i = 0; i < world_size; ++i) {
+    par_ranks(pool.get(), world_size, [&](int i) {
         auto& r = ranks[i];
         const DeviceGuard g(r->dev);
         r->select_work(p.tp_bkt != nullptr);
         r->attn.prepare(b.lanes, r->stream.get(), p.brows[0], p.tp_bkt != nullptr);
-    }
+    });
     p.valid = true, prep = p;
 }
 bool TargetState::can_device_handoff() const noexcept {
@@ -594,7 +598,7 @@ void TargetState::forward_from_draft(std::span<DraftModel* const> drafts,
         }
         return;
     }
-    for (int r = 0; r < world_size; ++r) {
+    par_ranks(pool.get(), world_size, [&](int r) {
         auto& sr = *ranks[r];
         const i32 lanes = as<i32>(anchors[r].size());
         sr.rows = lanes * kVer, sr.has_img = false;
@@ -615,14 +619,11 @@ void TargetState::forward_from_draft(std::span<DraftModel* const> drafts,
             h.num_dsts = 1;
             ck(draft_handoff_tokens(h, sr.stream.get()));
         }
-    }
-    for (int r = 0; r < world_size; ++r) {
-        const auto& sr = *ranks[r];
         const DecodeGraph* g = p.bkts[r] == nullptr
                                    ? sr.empty_graph.get()
                                    : (p.ret_dec[r] ? p.bkts[r]->graph_ret : p.bkts[r]->graph).get();
         g->launch();
-    }
+    });
 }
 bool TargetState::try_tp_attn_commit_graph(std::span<const i32> ends, cudaGraphExec_t extra_exec) {
     const auto& r0 = *ranks[0];

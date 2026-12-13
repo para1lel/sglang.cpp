@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -44,6 +45,72 @@ std::string dep_exception_message(const std::exception_ptr& e) {
         return "Unknown DEP engine error";
     }
 }
+StepNotifier::StepNotifier() : worker_([this] { run(); }) {
+}
+StepNotifier::~StepNotifier() {
+    {
+        const Lock lk(mu_);
+        stopping_ = true;
+    }
+    cv_.notify_one();
+    if (worker_.joinable())
+        worker_.join();
+}
+void StepNotifier::notify_batch(std::vector<std::shared_ptr<JobSignal>>& sigs) {
+    if (sigs.empty())
+        return;
+    {
+        const Lock lk(mu_);
+        if (queue_.empty()) {
+            queue_.swap(sigs);
+        } else {
+            queue_.insert(queue_.end(), std::make_move_iterator(sigs.begin()),
+                          std::make_move_iterator(sigs.end()));
+            sigs.clear();
+        }
+    }
+    cv_.notify_one();
+}
+void StepNotifier::run() {
+    std::vector<std::shared_ptr<JobSignal>> batch;
+    batch.reserve(static_cast<std::size_t>(kMaxDepLanes) * static_cast<std::size_t>(kDepRanks));
+    for (;;) {
+        {
+            std::unique_lock lk(mu_);
+            cv_.wait(lk, [this] { return stopping_ || !queue_.empty(); });
+            if (queue_.empty())
+                return;
+            batch.swap(queue_);
+        }
+        for (const auto& s : batch)
+            s->cv.notify_one();
+        batch.clear();
+    }
+}
+bool DepStepQueue::empty() const noexcept {
+    return count == 0;
+}
+std::size_t DepStepQueue::size() const noexcept {
+    return static_cast<std::size_t>(count);
+}
+DepStep& DepStepQueue::front() noexcept {
+    return slots[static_cast<std::size_t>(head)];
+}
+void DepStepQueue::push_back(DepStep&& s) noexcept {
+    const int tail = (head + count) % kCap;
+    slots[static_cast<std::size_t>(tail)] = std::move(s);
+    ++count;
+}
+void DepStepQueue::pop_front() noexcept {
+    slots[static_cast<std::size_t>(head)] = DepStep{};
+    head = (head + 1) % kCap;
+    --count;
+}
+void DepStepQueue::clear() noexcept {
+    while (count > 0)
+        pop_front();
+    head = 0;
+}
 DepJob::DepJob(std::uint64_t id, EnginePrompt p, int draft, bool h, std::shared_ptr<JobSignal> s)
     : in(std::move(p)), pend(static_cast<int>(in.prompt.size())), seq(id), health(h),
       queued(Clock::now()), sig(std::move(s)) {
@@ -75,12 +142,13 @@ void DepJob::mark_admitted(int h) {
     }
     sig->cv.notify_one();
 }
+void DepJob::push_step_quiet(DepStep&& s) {
+    const Lock lk(sig->mu);
+    pending.push_back(std::move(s));
+    pending_count.store(static_cast<int>(pending.size()), std::memory_order_release);
+}
 void DepJob::push_step(DepStep&& s) {
-    {
-        const Lock lk(sig->mu);
-        pending.push_back(std::move(s));
-        pending_count.store(static_cast<int>(pending.size()), std::memory_order_release);
-    }
+    push_step_quiet(std::move(s));
     sig->cv.notify_one();
 }
 void DepJob::set_fin(FinishReason f, bool ret, bool clr) {
@@ -364,16 +432,17 @@ int dep_next_decode_debt(DebtInput d) noexcept {
         return std::max(0, d.debt - 1);
     const int ranks = std::max(1, d.dp_ranks);
     const bool big = d.max_pre_rows > 1024;
+    int next = static_cast<int>(d.dec_lanes >= 4 * ranks && big);
     if (d.dec_lanes >= 19 * ranks)
-        return big ? 6 : 4;
-    if (d.dec_lanes >= 14 * ranks)
-        return big ? 4 : 3;
-    if (d.dec_lanes >= 9 * ranks)
-        return big ? 3 : 1;
-    return static_cast<int>(d.dec_lanes >= 4 * ranks && big);
+        next = big ? 6 : 4;
+    else if (d.dec_lanes >= 14 * ranks)
+        next = big ? 4 : 3;
+    else if (d.dec_lanes >= 9 * ranks)
+        next = big ? 3 : 1;
+    return d.max_decode_debt >= 0 ? std::min(next, d.max_decode_debt) : next;
 }
 bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
-                             int& hold) noexcept {
+                             int& hold, int max_hold) noexcept {
     if (dp_ranks <= 1 || dec_lanes == 0)
         return debt = 0, hold = 0, false;
     if (debt > 0)
@@ -384,8 +453,9 @@ bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressu
         static_cast<int>(dec_lanes >= 14 * dp_ranks) + static_cast<int>(dec_lanes >= 19 * dp_ranks);
     static constexpr std::array<int, 3> kLim1{3, 5, 6};
     static constexpr std::array<int, 3> kLim2{1, 2, 3};
-    const int lim =
-        (pressure.ready * 2 >= dp_ranks ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
+    int lim = (pressure.ready * 2 >= dp_ranks ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
+    if (max_hold >= 0)
+        lim = std::min(lim, max_hold);
     const bool skip = hold < lim;
     return hold = skip ? hold + 1 : 0, skip;
 }
@@ -396,8 +466,8 @@ void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& o
     if (any_decode && w.rank_count > 1 && decode_debt == 0)
         for (const auto& rk : ranks)
             pressure.add(rk);
-    if (!any_decode ||
-        !dep_decide_skip_prefill(w.rank_count, w.dec, pressure, decode_debt, pre_hold)) {
+    if (!any_decode || !dep_decide_skip_prefill(w.rank_count, w.dec, pressure, decode_debt,
+                                                pre_hold, opt.max_prefill_hold)) {
         const int cap = dep_prefill_cap(
             {w.rank_count, opt.max_target_rows, any_decode, pressure, opt.mixed_prefill_cap});
         for (int r = 0; r < w.rank_count; ++r)
@@ -411,7 +481,8 @@ void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& o
         pre_hold = 0;
     } else if (w.rank_count > 1) {
         const auto [count, maximum] = dep_planned_prefill_stats(w);
-        decode_debt = dep_next_decode_debt({decode_debt, w.dec, count, maximum, w.rank_count});
+        decode_debt = dep_next_decode_debt(
+            {decode_debt, w.dec, count, maximum, w.rank_count, opt.max_decode_debt});
     }
     if (w.width != 0)
         for (auto& rk : ranks)

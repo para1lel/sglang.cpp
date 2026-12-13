@@ -79,6 +79,8 @@ struct DevicePoolScope {
     DevicePoolScope& operator=(DevicePoolScope&&) = delete;
     const DevicePools* previous_;
 };
+const DevicePools* current_device_pools() noexcept;
+class RankLaunchPool;
 size_t workspace_backing_bytes(size_t bytes) noexcept;
 struct DeviceBuffer {
     DeviceBuffer();
@@ -135,6 +137,7 @@ struct PinnedStaging {
     PinnedStaging& operator=(const PinnedStaging&) = delete;
     PinnedStaging(PinnedStaging&& other) noexcept;
     PinnedStaging& operator=(PinnedStaging&& other) noexcept;
+    void reserve(PinnedAlloc req);
     uint8_t* acquire(PinnedAlloc req);
     void record(int dev, cudaStream_t s);
     struct Slot {
@@ -276,6 +279,7 @@ struct MegaMoeWorkspace {
     void enqueue_rank_capture(int l, int rank, const FfnRank& r,
                               MegaMoePass pass = MegaMoePass::target) const;
     void set_req_rows(int rank, cudaStream_t stream, int rows) const;
+    void set_launch_pool(const RankLaunchPool* pool) const noexcept;
     static void reserve_routes(const FfnRank& r);
     class State;
     std::unique_ptr<State> state_;
@@ -446,6 +450,7 @@ struct DraftModel {
                               bool cuda_graphs);
     static void launch_tp_record_context(std::span<DraftModel* const> r, cudaGraphExec_t exec);
     void set_mnnvl(const SglangGpuMnnvlHandlesV2* ar) noexcept;
+    void set_launch_pool(const RankLaunchPool* pool) const noexcept;
     const int32_t* proposal_tokens_device() const noexcept;
     void reserve_workspace();
     void prepare_graphs();

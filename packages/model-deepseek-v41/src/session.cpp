@@ -37,6 +37,10 @@ constexpr auto kFNone = SGLANG_MODEL_FINISH_NONE_V2, kFStop = SGLANG_MODEL_FINIS
 template <class T, class U> constexpr T as(U x) noexcept {
     return static_cast<T>(x);
 }
+template <class F> void par_ranks(const RankLaunchPool* pool, int world, const F& fn) {
+    RankLaunchPool::dispatch(
+        pool, world, [](int r, const void* p) { (*static_cast<const F*>(p))(r); }, &fn);
+}
 bool valid_tok(i32 t) {
     return t >= 0 && t < kV;
 }
@@ -85,10 +89,9 @@ std::unique_ptr<TokenScore> logprob(SpanF lg, i32 tok, sz top) {
 }
 std::vector<double> label_logprobs(SpanF lg, std::span<const i32> toks) {
     const auto norm = log_norm(lg);
-    std::vector<double> sc;
-    sc.reserve(toks.size());
-    for (const auto tok : toks)
-        sc.push_back(score_logit(lg, tok, norm));
+    std::vector<double> sc(toks.size());
+    for (sz i = 0; i < toks.size(); ++i)
+        sc[i] = score_logit(lg, toks[i], norm);
     return sc;
 }
 struct Request {
@@ -311,6 +314,8 @@ struct RankWave {
     std::vector<TargetScoreRange> host_ranges;
     std::vector<DraftVerification> verifications;
     std::vector<OrdinarySample> samples;
+    std::array<i32, lane_limit> ends{};
+    std::array<TargetContext, lane_limit> ctxs{};
     sz host_score_rows = 0;
 };
 struct Output {
@@ -330,9 +335,10 @@ std::shared_ptr<SglangGpuCommGroupV2> make_group(const Runtime& rt) {
                             nullptr, &ptr, &e) != 0)
         throw std::runtime_error(e.message);
     return {ptr, [&rt](SglangGpuCommGroupV2* p) {
-                SglangErrorV1 err{};
-                if (p != nullptr)
+                if (p != nullptr) {
+                    SglangErrorV1 err{};
                     static_cast<void>(rt.gpu.comm->destroy(rt.gpu_context, p, &err));
+                }
             }};
 }
 Opts check_opts(const Runtime& rt, const SglangModelSessionOptionsV2& in) {
@@ -396,7 +402,8 @@ TargetModel make_target(const Runtime& rt, const Opts& o, SglangGpuCommGroupV2* 
         rt.gpu,
         rt.gpu_context,
         g,
-        TargetModelConfig(o.max_lanes, o.page_tokens, 1, o.max_target_rows, o.mtp_steps != 0, par)};
+        TargetModelConfig(o.max_lanes, o.page_tokens, 1, o.max_target_rows, o.mtp_steps != 0, par),
+    };
 }
 void push_token(Output& out, Request& r, i32 tok, SpanF lg) {
     if (tok < 0) {
@@ -509,8 +516,9 @@ struct SessionState {
         model.quiesce_kv_transfer(), model.synchronize();
     }
     void prep_graphs() {
-        const i32 rows = std::min(opts.max_target_rows, opts.max_lanes * (opts.mtp_steps + 1));
-        model.prepare_decode_graphs(rows, opts.cuda_graphs != 0, opts.mtp_steps != 0);
+        model.prepare_decode_graphs(
+            std::min(opts.max_target_rows, opts.max_lanes * (opts.mtp_steps + 1)),
+            opts.cuda_graphs != 0, opts.mtp_steps != 0);
         if (opts.cuda_graphs != 0)
             for (auto* d : model.draft())
                 if (d != nullptr)
@@ -534,7 +542,7 @@ struct SessionState {
             const auto [cap, fb] = device_memory(rt.devices[r]);
             const sz c = ceiling_of(cap, u);
             const sz room = c - std::min(c, cap - fb - kPage);
-            rank_pages[r] = (room - std::min(room, ws + margin)) / kPage;
+            rank_pages[r] = (room - std::min(room, ws + margin)) / kPage,
             safe = std::min(rank_pages[r], safe);
         }
         if (safe == 0 || as<sz>(req) > safe)
@@ -666,27 +674,25 @@ struct SessionState {
         for (const auto& l : w.lanes)
             append_lane_tokens(w, l, l.proposal ? &w.proposals[*l.proposal] : nullptr);
     }
-    static std::vector<TargetAttentionSpec>
-    make_attention_specs(std::array<RankWave, kRanks>& waves, int dp) {
-        const bool trim = should_trim(waves, dp);
-        std::vector<TargetAttentionSpec> specs(as<sz>(dp));
-        for (int r = 0; r < dp; ++r) {
+    std::vector<TargetAttentionSpec> make_attention_specs() {
+        const bool trim = should_trim(waves, dp_ranks);
+        std::vector<TargetAttentionSpec> specs(as<sz>(dp_ranks));
+        for (int r = 0; r < dp_ranks; ++r) {
             auto& w = waves[r];
             const i32 n = build_attention_rows(w, trim);
             specs[r] = {w.attention, n, !w.images.empty(), is_full_verification(w)};
         }
         return specs;
     }
-    static std::vector<TargetRankBatch> make_batches(std::array<RankWave, kRanks>& waves, int dp,
-                                                     bool attention_ready = false) {
-        const bool trim = attention_ready ? false : should_trim(waves, dp);
-        std::vector<TargetRankBatch> batches(as<sz>(dp));
-        for (int r = 0; r < dp; ++r) {
+    std::vector<TargetRankBatch> make_batches(bool attention_ready = false) {
+        const bool trim = attention_ready ? false : should_trim(waves, dp_ranks);
+        std::vector<TargetRankBatch> batches(as<sz>(dp_ranks));
+        for (int r = 0; r < dp_ranks; ++r) {
             auto& w = waves[r];
             if (!attention_ready)
                 static_cast<void>(build_attention_rows(w, trim));
-            build_token_rows(w);
-            batches[r] = {w.attention, w.tokens, w.history, w.images, is_full_verification(w)};
+            build_token_rows(w),
+                batches[r] = {w.attention, w.tokens, w.history, w.images, is_full_verification(w)};
         }
         return batches;
     }
@@ -708,9 +714,9 @@ struct SessionState {
             }
             classify_lane_scores(w, l, off);
         }
-        auto* const logits = model.launch_logits(rank, w.score_indices, w.host_ranges, w.samples,
-                                                 !w.verifications.empty());
-        if (!w.verifications.empty())
+        if (auto* const logits = model.launch_logits(rank, w.score_indices, w.host_ranges,
+                                                     w.samples, !w.verifications.empty());
+            !w.verifications.empty())
             draft->launch_verification(logits, w.verifications, graphs);
     }
     Output decode(const WaveLane& l, const RankWave& w, DraftModel* draft, SpanF lg,
@@ -747,36 +753,32 @@ struct SessionState {
         const auto row_lg = [&](int i) {
             return l.verification ? SpanF{} : lg.subspan(as<sz>(i) * kV, kV);
         };
-        for (int i = 0; i < ver.accepted; ++i) {
-            push_token(out, r, w.proposals[prop].tokens[i], row_lg(i)), ++out.accepted,
+        for (int i = 0; i < ver.accepted; ++i)
+            if (push_token(out, r, w.proposals[prop].tokens[i], row_lg(i)), ++out.accepted,
                 ++out.committed;
-            if (out.finish != kFNone)
+                out.finish != kFNone)
                 return out;
-        }
         push_token(out, r, ver.next_token, row_lg(ver.accepted));
         return out;
     }
-    std::vector<Output> consume_rank(i32 rank, const RankWave& w, DraftModel* draft) {
+    std::vector<Output> consume_rank(i32 rank, RankWave& w, DraftModel* draft) {
         const auto scores = model.read_logits(rank);
         const auto samples = model.read_samples(rank);
         const auto ver = w.verifications.empty() ? std::span<const DraftVerificationResult>{}
                                                  : draft->verification_results();
         std::vector<Output> outs;
         outs.reserve(w.lanes.size());
-        std::array<i32, lane_limit> ends{};
-        std::array<TargetContext, lane_limit> ctxs{};
         for (sz i = 0; i < w.lanes.size(); ++i) {
             const auto& l = w.lanes[i];
             SpanF lg;
             std::optional<i32> sampled;
             if (l.ordinary) {
-                const auto j = *l.ordinary;
-                const auto tok = samples[j];
-                if (tok == ordinary_sample_host) {
-                    sampled = sampler.sample(
-                        *l.request, model.read_sample_logits({rank, w.samples[j].score_offset}));
+                const auto& sm = w.samples[*l.ordinary];
+                if (const auto tok = samples[*l.ordinary]; tok == ordinary_sample_host) {
+                    sampled = sampler.sample(*l.request,
+                                             model.read_sample_logits({rank, sm.score_offset}));
                 } else {
-                    if (tok >= 0 && !w.samples[j].greedy)
+                    if (tok >= 0 && !sm.greedy)
                         ++l.request->random.counter;
                     sampled = tok;
                 }
@@ -785,10 +787,9 @@ struct SessionState {
             }
             outs.push_back(l.plan->phase == kDec ? decode(l, w, draft, lg, ver, sampled)
                                                  : finish_prefill(sampler, l, lg, sampled));
-            ends[i] = l.request->committed = outs.back().committed;
-            ctxs[i] = {l.plan->lane, l.start_row, l.plan->begin, ends[i] - l.plan->begin};
+            w.ends[i] = l.request->committed = outs.back().committed;
+            w.ctxs[i] = {l.plan->lane, l.start_row, l.plan->begin, w.ends[i] - l.plan->begin};
         }
-        model.commit(rank, {ends.data(), outs.size()}, {ctxs.data(), outs.size()});
         return outs;
     }
     bool has_images() const noexcept {
@@ -862,8 +863,8 @@ Session::Session(Runtime& rt, const SglangModelSessionOptionsV2& opts)
                  try {
                      st->quiesce();
                  } catch (const std::exception& e) {
-                     st->pools.quarantine();
-                     std::cerr << "DeepSeek-V4.1-Flash shutdown: " << e.what() << '\n';
+                     st->pools.quarantine(),
+                         std::cerr << "DeepSeek-V4.1-Flash shutdown: " << e.what() << '\n';
                  }
                  delete st;
              }),
@@ -914,8 +915,7 @@ void Session::cancel(i32 rank, i32 lane) {
             for (const auto& emb : img.embeddings)
                 img_b += emb.size();
     }
-    entry.reset();
-    if (img_b != 0)
+    if (entry.reset(); img_b != 0)
         s.bytes.fetch_sub(img_b);
 }
 int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2> plans,
@@ -933,8 +933,9 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
     for (int r = 0; r < s.dp_ranks; ++r) {
         if (plans[r].rank != r)
             throw std::invalid_argument("DeepSeek wave rank plans must be in rank order");
-        s.prepare_rank(s.waves[r], plans[r], drafts[r]), dreqs[r] = s.waves[r].drafts;
-        propose |= !dreqs[r].empty(), has_rows |= !s.waves[r].lanes.empty();
+        s.prepare_rank(s.waves[r], plans[r], drafts[r]), dreqs[r] = s.waves[r].drafts,
+                                                         propose |= !dreqs[r].empty(),
+                                                         has_rows |= !s.waves[r].lanes.empty();
     }
     const bool graphs = s.opts.cuda_graphs != 0 && has_rows;
     try {
@@ -942,21 +943,24 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
         bool dev_handoff = false;
         if (propose) {
             DraftModel::launch_propose_wave(drafts, {dreqs.data(), as<sz>(s.world)}, graphs);
-            s.model.prepare_attention(SessionState::make_attention_specs(s.waves, s.dp_ranks),
-                                      graphs);
-            dev_handoff = s.try_device_handoff(drafts);
-            if (!dev_handoff)
+            s.model.prepare_attention(s.make_attention_specs(), graphs);
+            if (dev_handoff = s.try_device_handoff(drafts); !dev_handoff)
                 s.collect_proposals(drafts);
         }
         if (!dev_handoff)
-            s.model.forward(SessionState::make_batches(s.waves, s.dp_ranks, propose), graphs);
-        for (int r = 0; r < s.dp_ranks; ++r)
-            s.launch_scores(r, s.waves[r], drafts[r], graphs);
+            s.model.forward(s.make_batches(propose), graphs);
+        const auto* const lp = s.model.state_->pool.get();
+        par_ranks(lp, s.dp_ranks,
+                  [&](int r) { s.launch_scores(r, s.waves[r], drafts[r], graphs); });
         if (dev_handoff)
             s.collect_proposals(drafts);
         std::array<std::vector<Output>, kRanks> results;
         for (int r = 0; r < s.dp_ranks; ++r)
             results[r] = s.consume_rank(r, s.waves[r], drafts[r]);
+        par_ranks(lp, s.dp_ranks, [&](int r) {
+            s.model.commit(r, {s.waves[r].ends.data(), results[r].size()},
+                           {s.waves[r].ctxs.data(), results[r].size()});
+        });
         if (s.has_images())
             s.model.synchronize();
         s.bytes.store(s.prune_images());

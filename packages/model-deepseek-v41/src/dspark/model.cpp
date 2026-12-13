@@ -1,3 +1,4 @@
+#include "sglang/model_deepseek_v41/detail/rank_pool.h"
 #include "sglang/model_deepseek_v41/runtime.h"
 #include <algorithm>
 #include <cmath>
@@ -19,9 +20,7 @@ struct CaptureCounter {
 };
 void record_ar_cb(const void* ctx, int32_t ts) {
     const auto& c = *static_cast<const CaptureCounter*>(ctx);
-    ++c.total;
-    if (ts != 0)
-        ++c.twoshot;
+    ++c.total, c.twoshot += static_cast<int64_t>(ts != 0);
 }
 void ck(cudaError_t r) {
     check_cuda(r);
@@ -38,13 +37,18 @@ template <class T> T* ptr(const DeviceBuffer& b) {
 template <class... Bs> size_t total_bytes(const Bs&... bs) noexcept {
     return (bs.size() + ...);
 }
+template <class F> void par_ranks(const RankLaunchPool* p, int n, const F& fn) {
+    RankLaunchPool::dispatch(
+        p, n, [](int r, const void* c) { (*static_cast<const F*>(c))(r); }, &fn);
+}
 template <class T> struct Pinned {
     void reserve(size_t n) {
-        if (n <= cap)
-            return;
-        T* p = nullptr;
-        ck(cudaMallocHost(reinterpret_cast<void**>(&p), n * sizeof(T)));
-        buf = {p, [](T* x) { static_cast<void>(cudaFreeHost(x)); }}, cap = n;
+        if (n > cap) {
+            const size_t alloc = std::max(n, cap * 2);
+            T* p = nullptr;
+            ck(cudaMallocHost(reinterpret_cast<void**>(&p), alloc * sizeof(T)));
+            buf = {p, [](T* x) { static_cast<void>(cudaFreeHost(x)); }}, cap = alloc;
+        }
     }
     std::shared_ptr<T> buf;
     size_t cap = 0;
@@ -98,9 +102,8 @@ struct DraftModelState {
         std::array<float, rotary_width / 2> h{};
         fill_draft_rotary_freqs(h),
             ck(cudaMemcpy(freqs.data(), h.data(), sizeof(h), cudaMemcpyHostToDevice));
-        for (int32_t i = 0; i < 4; ++i)
-            ck(cudaEventCreateWithFlags(std::array{&prop_done, &ev_sync, &ev_vocab, &ev_join}[i],
-                                        cudaEventDisableTiming));
+        for (auto* e : {&prop_done, &ev_sync, &ev_vocab, &ev_join})
+            ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     }
     ~DraftModelState() {
         int prev = -1;
@@ -494,28 +497,27 @@ struct DraftModelState {
     }
     static void tp_join(std::span<DraftModel* const> ranks) {
         const auto& r0 = *ranks[0]->state_;
+        const DeviceGuard g0(r0.dev);
         for (size_t r = 1; r < ranks.size(); ++r) {
             const auto& sr = *ranks[r]->state_;
             {
                 const DeviceGuard gr(sr.dev);
                 ck(cudaEventRecord(sr.ev_join, sr.stream));
             }
-            const DeviceGuard g0j(r0.dev);
             ck(cudaStreamWaitEvent(r0.stream, sr.ev_join, 0));
         }
     }
     static void tp_launch_exec(std::span<DraftModel* const> ranks, cudaGraphExec_t exec) {
         const auto& r0 = *ranks[0]->state_;
+        const DeviceGuard g0(r0.dev);
         for (size_t r = 1; r < ranks.size(); ++r) {
             const auto& sr = *ranks[r]->state_;
             {
                 const DeviceGuard gr(sr.dev);
                 ck(cudaEventRecord(sr.ev_sync, sr.stream));
             }
-            const DeviceGuard g0(r0.dev);
             ck(cudaStreamWaitEvent(r0.stream, sr.ev_sync, 0));
         }
-        const DeviceGuard g0(r0.dev);
         ck(cudaGraphLaunch(exec, r0.stream)), tp_fork(ranks);
     }
     static bool can_tp_ar_mhc(const DraftModelState& r0, int32_t nrows) noexcept {
@@ -667,22 +669,18 @@ struct DraftModelState {
     }
     static bool try_launch_tp_fused(std::span<DraftModel* const> ranks) {
         const auto& r0 = *ranks[0]->state_;
-        const int32_t n = r0.rows / kBlk;
-        if (!r0.use_graphs || n <= 0 || n > lane_limit)
+        if (!r0.use_graphs || r0.rows <= 0 || r0.rows > lane_limit * kBlk)
             return false;
+        const int32_t n = r0.rows / kBlk;
         const auto* rec = get_tp_fused_prop(ranks, n);
         if (rec == nullptr)
             return false;
-        const auto* const mm = r0.mega_ffn;
         for (int r = 0; r < i32(ranks.size()); ++r)
-            mm->set_req_rows(r, ranks[r]->state_->stream, r0.rows);
+            r0.mega_ffn->set_req_rows(r, ranks[r]->state_->stream, r0.rows);
         tp_launch_exec(ranks, rec->exec.get());
         if (rec->ar_total > 0) {
-            const std::array<int64_t, 3> args{
-                int64_t{kFusedBkts[fused_bkt_idx(n)]} * kBlk,
-                rec->ar_total,
-                rec->ar_twoshot,
-            };
+            const int64_t rows_bkt = int64_t{kFusedBkts[fused_bkt_idx(n)]} * kBlk;
+            const std::array<int64_t, 3> args{rows_bkt, rec->ar_total, rec->ar_twoshot};
             SglangErrorV1 err{};
             if (r0.gpu->control(r0.gpu_ctx, r0.group, SGLANG_GPU_CTRL_RECORD_REPLAY, args.data(),
                                 args.size(), nullptr, nullptr, nullptr, &err) != 0)
@@ -741,21 +739,19 @@ struct DraftModelState {
             if (fused[r] == nullptr)
                 return false;
         }
-        const auto* const mm = ranks.front()->state_->mega_ffn;
-        for (size_t r = 0; r < ranks.size(); ++r)
-            mm->set_req_rows(i32(r), ranks[r]->state_->stream, ranks[r]->state_->rows);
-        for (size_t r = 0; r < ranks.size(); ++r)
-            fused[r]->launch();
-        for (const auto* d : ranks)
-            if (const auto& s = *d->state_; s.rows > 0) {
+        par_ranks(ranks.front()->state_->pool, i32(ranks.size()), [&](int r) {
+            const auto& s = *ranks[r]->state_;
+            s.mega_ffn->set_req_rows(r, s.stream, s.rows), fused[r]->launch();
+            if (s.rows > 0) {
                 const DeviceGuard guard(s.dev);
                 s.read_proposals();
             }
+        });
         return true;
     }
     static void finish_eager_propose(std::span<DraftModel* const> ranks) {
-        for (const auto* d : ranks)
-            if (const auto& s = *d->state_; s.rows > 0) {
+        par_ranks(ranks.front()->state_->pool, i32(ranks.size()), [&](int r) {
+            if (const auto& s = *ranks[r]->state_; s.rows > 0) {
                 const DeviceGuard guard(s.dev);
                 if (!s.launch_prop(kHead))
                     s.submit_head();
@@ -763,12 +759,14 @@ struct DraftModelState {
                     ck(draft_sample_bucket(s.sample_batch(nullptr), s.rows / kBlk, s.stream));
                 s.read_proposals();
             }
+        });
     }
     int32_t rank, dev, tp_size, local_heads, local_groups, local_out_w;
     cudaStream_t stream;
     cudaEvent_t prop_done = nullptr, ev_sync = nullptr, ev_vocab = nullptr, ev_join = nullptr;
     FfnWorkspace* ffn;
     const MegaMoeWorkspace* mega_ffn = nullptr;
+    const RankLaunchPool* pool = nullptr;
     const SglangGpuRuntimeV2* gpu = nullptr;
     const SglangGpuMnnvlHandlesV2* mnnvl = nullptr;
     void* gpu_ctx = nullptr;
@@ -858,15 +856,17 @@ void DraftModel::launch_tp_record_context(std::span<DraftModel* const> ranks,
 void DraftModel::record_context_tp(std::span<DraftModel* const> ranks,
                                    std::span<const std::span<const DraftContext>> lists,
                                    bool cuda_graphs) {
-    if (auto* exec = prepare_tp_record_context(ranks, lists, cuda_graphs); exec != nullptr) {
+    if (auto* exec = prepare_tp_record_context(ranks, lists, cuda_graphs); exec != nullptr)
         launch_tp_record_context(ranks, exec);
-        return;
-    }
-    for (size_t r = 0; r < ranks.size(); ++r)
-        ranks[r]->record_context(lists[r]);
+    else
+        for (size_t r = 0; r < ranks.size(); ++r)
+            ranks[r]->record_context(lists[r]);
 }
 void DraftModel::set_mnnvl(const SglangGpuMnnvlHandlesV2* ar) noexcept {
     state_->mnnvl = ar;
+}
+void DraftModel::set_launch_pool(const RankLaunchPool* pool) const noexcept {
+    state_->pool = pool;
 }
 const int32_t* DraftModel::proposal_tokens_device() const noexcept {
     return ptr<int32_t>(state_->w_pr);
@@ -876,7 +876,8 @@ void DraftModel::reserve_workspace() {
     const DeviceGuard guard(s.dev);
     const size_t lanes = s.ctx.size();
     s.reserve_ctx(std::max(size_t{draft_window}, lanes * 7)), s.reserve_wave(lanes),
-        s.reserve_ver(lanes);
+        s.reserve_ver(lanes), s.prop_ids.reserve(lanes * kBlk),
+        s.staging.reserve({s.dev, std::max(sizeof(DraftContextBatch), s.meta_lay.total)});
     MegaMoeWorkspace::reserve_routes(FfnRank(&s.stages.front().ffn, s.ffn, s.dev, s.stream,
                                              i32(lanes) * kBlk, nullptr, nullptr));
 }
@@ -899,12 +900,11 @@ void DraftModel::bind_ffn(MegaMoeWorkspace& ws, std::span<DraftModel* const> ran
     std::array<int, max_ranks> devs{};
     for (size_t r = 0; r < world; ++r)
         ranks[r]->state_->mega_ffn = &ws, devs[r] = ranks[r]->state_->dev;
-    const auto d_span = std::span(devs).first(world);
     for (int l = 0; l < kLayers; ++l) {
         std::array<const MegaMoeWeights*, max_ranks> pk{};
         for (size_t r = 0; r < world; ++r)
             pk[r] = ranks[r]->state_->stages[l].ffn.packed;
-        ws.bind(l, std::span(pk).first(world), d_span, MegaMoePass::draft);
+        ws.bind(l, std::span(pk).first(world), std::span(devs).first(world), MegaMoePass::draft);
     }
 }
 void DraftModel::launch_propose_wave(std::span<DraftModel* const> ranks,
@@ -912,10 +912,12 @@ void DraftModel::launch_propose_wave(std::span<DraftModel* const> ranks,
                                      bool cuda_graphs) {
     const size_t world = ranks.size();
     const bool tp = ranks.front()->state_->tp_size > 1;
-    bool active = false;
-    for (size_t r = 0; r < world; ++r)
-        active |= ranks[r]->state_->prepare_upload(tp ? reqs[0] : reqs[r], cuda_graphs);
-    if (!active)
+    const auto* const lp = ranks.front()->state_->pool;
+    std::array<uint8_t, max_ranks> act{};
+    par_ranks(lp, i32(world), [&](int r) {
+        act[r] = uint8_t{ranks[r]->state_->prepare_upload(tp ? reqs[0] : reqs[r], cuda_graphs)};
+    });
+    if (std::ranges::all_of(std::span(act).first(world), [](uint8_t v) { return v == 0; }))
         return;
     const bool fused = cuda_graphs && ranks.front()->state_->mega_ffn != nullptr;
     if (tp) {
@@ -927,32 +929,30 @@ void DraftModel::launch_propose_wave(std::span<DraftModel* const> ranks,
         return;
     for (int32_t l = 0; l < kLayers; ++l) {
         std::array<FfnRank, max_ranks> subs{};
-        for (size_t r = 0; r < world; ++r) {
+        par_ranks(lp, i32(world), [&](int r) {
             auto& s = *ranks[r]->state_;
             const DeviceGuard guard(s.dev);
             if (s.rows > 0 && !s.launch_prop(l))
                 s.submit_layer(l);
             subs[r] = FfnRank(&s.stages[l].ffn, s.ffn, s.dev, s.stream, s.rows, s.w_in.data(),
                               s.w_out.data());
-        }
-        ranks.front()->state_->mega_ffn->forward(l, std::span(subs).first(world),
-                                                 MegaMoePass::draft);
+        });
+        ranks[0]->state_->mega_ffn->forward(l, std::span(subs).first(world), MegaMoePass::draft);
     }
     DraftModelState::finish_eager_propose(ranks);
 }
 std::array<std::vector<DraftTokens>, max_ranks>
 DraftModel::finish_propose_wave(std::span<DraftModel* const> ranks) {
     std::array<std::vector<DraftTokens>, max_ranks> out;
-    const size_t n = ranks.front()->state_->tp_size > 1 ? 1 : ranks.size();
-    for (size_t r = 0; r < n; ++r)
-        out[r] = ranks[r]->state_->collect_proposals();
+    const int n = ranks.front()->state_->tp_size > 1 ? 1 : i32(ranks.size());
+    par_ranks(ranks.front()->state_->pool, n,
+              [&](int r) { out[r] = ranks[r]->state_->collect_proposals(); });
     return out;
 }
 std::array<std::vector<DraftTokens>, max_ranks>
 DraftModel::propose_wave(std::span<DraftModel* const> ranks,
                          std::span<const std::span<const DraftRequest>> reqs, bool cuda_graphs) {
-    launch_propose_wave(ranks, reqs, cuda_graphs);
-    return finish_propose_wave(ranks);
+    return launch_propose_wave(ranks, reqs, cuda_graphs), finish_propose_wave(ranks);
 }
 DraftCommit DraftModel::verify(size_t row, std::span<const float> target_rows,
                                DraftRandom& random) const {
@@ -986,13 +986,13 @@ void DraftModel::launch_verification(float* target_logits, std::span<const Draft
         auto verify = s.ver_batch();
         verify.target_logits = target_logits, ck(draft_verify_device(verify, n, s.stream));
     } else {
-        s.host_geom = {target_logits, s.rows / kBlk, n};
+        s.host_geom = {target_logits, s.rows / kBlk, n},
         copy_h2d(s.ver_geom.data(), sizeof(s.host_geom), &s.host_geom, s.stream),
-            b->verification->launch();
+        b->verification->launch();
     }
     copy_d2h(s.vh_rs.buf.get(), items.size() * sizeof(DraftVerificationResult), s.v_rs.data(),
-             s.stream);
-    s.ver_cnt = items.size();
+             s.stream),
+        s.ver_cnt = items.size();
 }
 std::span<const DraftVerificationResult> DraftModel::verification_results() const {
     return {state_->vh_rs.buf.get(), state_->ver_cnt};

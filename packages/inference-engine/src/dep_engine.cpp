@@ -56,6 +56,9 @@ struct DepEngine final : EngineService {
     EngineMetrics cnt;
     std::optional<EngineProfile> prof;
     Sz prof_lim = 0;
+    DepSteps step_buf;
+    std::vector<std::shared_ptr<JobSignal>> wake_sigs;
+    detail::StepNotifier notifier;
     std::jthread worker;
     DepEngine(ModelProvider p, KvCacheProvider kv, std::string cid, const SchedulerOptions& o)
         : prov(p), kv_prov(kv), cache_identity(std::move(cid)), opt(o), dp_ranks(o.config.dp_size),
@@ -300,14 +303,30 @@ struct DepEngine final : EngineService {
         if (max_full <= local.pages)
             return false;
         const int suffix_cnt = max_full - local.pages;
-        std::vector<SglangKvKeyV1> keys;
-        rk.cache.compute_suffix_keys(local, j->in.prompt, j->in.options.prefix_cache_salt,
-                                     local.pages, suffix_cnt, keys);
-        const uint32_t hint = lmcache->lookup_prefix_hint(keys);
         const uint32_t min_pg = lmcache->min_load_pages();
+        if (suffix_cnt < static_cast<int>(min_pg)) {
+            lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt));
+            return false;
+        }
+        std::vector<SglangKvKeyV1> keys;
+        const int first_cnt = std::min(suffix_cnt, static_cast<int>(min_pg));
+        rk.cache.compute_suffix_keys(local, j->in.prompt, j->in.options.prefix_cache_salt,
+                                     local.pages, first_cnt, keys);
+        uint32_t hint = lmcache->lookup_prefix_hint(keys);
         if (hint < min_pg) {
             lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt));
             return false;
+        }
+        while (hint == keys.size() && static_cast<int>(keys.size()) < suffix_cnt) {
+            const int cur = static_cast<int>(keys.size());
+            const int chunk = std::min(suffix_cnt - cur, std::max(32, cur * 2));
+            cache::DepPageCache::extend_suffix_keys(keys.back(), j->in.prompt, local.pages + cur,
+                                                    chunk, keys);
+            const uint32_t more =
+                lmcache->lookup_prefix_hint(std::span<const SglangKvKeyV1>(keys).subspan(cur));
+            hint += more;
+            if (more < static_cast<uint32_t>(chunk))
+                break;
         }
         const auto st = rk.cache.stats();
         const int64_t avail =
@@ -458,8 +477,11 @@ struct DepEngine final : EngineService {
             if (rk.health_waiters > 0)
                 cv.notify_all();
         }
-        if (res.output.token || res.output.prompt_logprobs || res.output.label_logprobs)
-            j->push_step(std::move(res));
+        if (res.output.token || res.output.prompt_logprobs || res.output.label_logprobs) {
+            j->push_step_quiet(std::move(res));
+            if (wake_sigs.empty() || wake_sigs.back().get() != j->sig.get())
+                wake_sigs.push_back(j->sig);
+        }
         if (fin) {
             if (in.abort_ctl)
                 in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
@@ -492,6 +514,7 @@ struct DepEngine final : EngineService {
                        offload_on ? &wave_ends : nullptr);
                 rows += ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL ? ln.end - ln.begin
                                                                    : 1 + r.draft_rows;
+                r = DepStep{};
             }
             if (offload_on && !wave_new.empty())
                 lmcache->submit_offload_wave(p.rank, ranks[p.rank].cache, wave_new, wave_ends);
@@ -501,6 +524,7 @@ struct DepEngine final : EngineService {
                               " rank=" + std::to_string(p.rank) + " accepted_draft_tokens=" +
                               std::to_string(c.accepted_draft_rows - before) + '\n');
         }
+        notifier.notify_batch(wake_sigs);
         all_waves += static_cast<U64>(std::all_of(w.rows.begin(), w.rows.begin() + w.rank_count,
                                                   [](int n) { return n > 0; }));
         notify_idle();
@@ -563,10 +587,8 @@ struct DepEngine final : EngineService {
         int next_debt = decode_debt;
         int next_hold = pre_hold;
         detail::dep_complete_plan(ranks, w, opt.dep, next_debt, next_hold);
-        if (w.width != 0) {
-            DepSteps res;
-            run_wave(lk, m, w, res);
-        }
+        if (w.width != 0)
+            run_wave(lk, m, w, step_buf);
         decode_debt = next_debt;
         pre_hold = next_hold;
         if (w.width == 0 && !lmcache_wakeup &&
@@ -622,6 +644,7 @@ struct DepEngine final : EngineService {
                 LmGuard& operator=(LmGuard&&) = delete;
             } const lm_guard{this, lm, lk};
             started = true, cv.notify_all();
+            wake_sigs.reserve(static_cast<Sz>(kMaxDepLanes) * static_cast<Sz>(dp_ranks));
             int decode_debt = 0;
             int pre_hold = 0;
             while (run_iteration(lk, m, decode_debt, pre_hold)) {
@@ -744,7 +767,7 @@ struct DepEngine final : EngineService {
                 done[i] = d;
             }
             if (!prog)
-                sig.cv.wait_for(jlk, 10ms);
+                sig.cv.wait_for(jlk, 50ms);
         }
         return true;
     }

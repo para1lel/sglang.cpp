@@ -3,9 +3,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <source_location>
 #include <span>
 #include <stdexcept>
@@ -847,6 +849,46 @@ void dep8_wave_and_override() {
     for (int r = 3; r < 8; ++r)
         expect(released.rows[r] == 54, "DEP8 decode-only rank rows mismatch");
 }
+void dep_pacing_caps_and_sha_keys() {
+    expect(detail::dep_next_decode_debt({0, 152, 1, 2048, 8, 2}) == 2,
+           "max_decode_debt did not cap DEP8 debt");
+    expect(detail::dep_next_decode_debt({0, 152, 1, 2048, 8, 0}) == 0,
+           "Zero max_decode_debt did not suppress DEP8 debt");
+    expect(detail::dep_next_decode_debt({3, 152, 0, 0, 8, 1}) == 2,
+           "max_decode_debt altered decode-only repayment");
+    int debt = 0;
+    int hold = 0;
+    expect(detail::dep_decide_skip_prefill(8, 152, {3, 3}, debt, hold, 1),
+           "max_prefill_hold=1 did not hold once");
+    expect(!detail::dep_decide_skip_prefill(8, 152, {3, 3}, debt, hold, 1) && hold == 0,
+           "max_prefill_hold=1 held past cap");
+    expect(!detail::dep_decide_skip_prefill(8, 152, {3, 3}, debt, hold, 0) && hold == 0,
+           "max_prefill_hold=0 did not release immediately");
+    sglang::engine::cache::DepPageCache cache(16);
+    cache.set_cache_identity("id");
+    std::vector<int> toks(512);
+    std::iota(toks.begin(), toks.end(), 0);
+    constexpr sglang::engine::cache::DepPrefix empty{};
+    std::vector<SglangKvKeyV1> full;
+    cache.compute_suffix_keys(empty, toks, "s", 0, 2, full);
+    std::vector<SglangKvKeyV1> inc;
+    cache.compute_suffix_keys(empty, toks, "s", 0, 1, inc);
+    sglang::engine::cache::DepPageCache::extend_suffix_keys(inc.back(), toks, 1, 1, inc);
+    constexpr std::array<std::uint8_t, 32> kH0{
+        0x60, 0xcc, 0x6c, 0x96, 0xdb, 0x30, 0x20, 0x96, 0x82, 0x98, 0x73,
+        0x83, 0x3c, 0x54, 0x72, 0x6a, 0x8a, 0xf7, 0x2a, 0x89, 0xbd, 0x86,
+        0xff, 0xde, 0xdf, 0xcd, 0x5a, 0xc3, 0x82, 0x7a, 0xef, 0x7f,
+    };
+    constexpr std::array<std::uint8_t, 32> kH1{
+        0x00, 0x2a, 0x3d, 0xc8, 0xcf, 0xc2, 0x72, 0xb8, 0x92, 0x1d, 0x70,
+        0xcb, 0xd1, 0x10, 0xc2, 0xa3, 0x01, 0x85, 0x05, 0x09, 0x23, 0x0a,
+        0x2a, 0x39, 0xe1, 0x44, 0xf5, 0xf0, 0x84, 0x4b, 0xed, 0x8d,
+    };
+    expect(full.size() == 2 && inc.size() == 2, "Wrong suffix key count");
+    expect(std::memcmp(full[0].bytes, kH0.data(), 32) == 0, "SHA-256 page0 mismatch");
+    expect(std::memcmp(full[1].bytes, kH1.data(), 32) == 0, "SHA-256 page1 mismatch");
+    expect(std::memcmp(inc[1].bytes, kH1.data(), 32) == 0, "extend_suffix_keys mismatch");
+}
 }
 
 int main() {
@@ -886,6 +928,7 @@ int main() {
         pending_exclusions();
         dep8_cap_and_pacing();
         dep8_wave_and_override();
+        dep_pacing_caps_and_sha_keys();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "dep_wave.cpp:" << error.what() << '\n';

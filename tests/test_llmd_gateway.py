@@ -129,9 +129,10 @@ def test_gateway_unavailable_topology_shares_affinity(
 def test_gateway_dep8_cpu_pinning_and_insufficient_cores(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    siblings = {cpu: str(cpu) for cpu in range(80)}
+    server_cpus = (*range(32), *range(48, 80))
+    siblings = {cpu: str(cpu) for cpu in server_cpus}
     assert _gateway_cpus(tmp_path / "ok", monkeypatch, siblings, ranks=8) == {
-        "native": ",".join(map(str, range(72))),
+        "native": ",".join(map(str, (*range(32), *range(48, 72)))),
         "envoy": "72,73,74,75",
         "epp": "76,77,78,79",
     }

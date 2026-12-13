@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/attention.h"
 #include "sglang/model_deepseek_v41/detail/ops_client.h"
+#include "sglang/model_deepseek_v41/detail/rank_pool.h"
 #include "sglang/model_deepseek_v41/megamoe_gemm.h"
 #include <algorithm>
 #include <array>
@@ -283,6 +284,16 @@ template <int Experts> int pick_graph_bucket(int rows) {
 size_t gate_max_logits_bytes(int rows, int experts) {
     return static_cast<size_t>(rows) * static_cast<size_t>(experts) * 8U * sizeof(float);
 }
+struct GemmCacheDeleter {
+    void operator()(megamoe_detail::GemmCache* c) const noexcept {
+        if (c != nullptr)
+            megamoe_detail::destroy_gemm_cache(c);
+    }
+};
+template <class F> void par_ranks(const RankLaunchPool* pool, int world, const F& fn) {
+    RankLaunchPool::dispatch(
+        pool, world, [](int r, const void* p) { (*static_cast<const F*>(p))(r); }, &fn);
+}
 }
 MegaMoeWeights::MegaMoeWeights(int device, int local_experts, int routed_inter, int shared_inter)
     : device_(device), experts_(local_experts), routed_inter_(routed_inter),
@@ -352,8 +363,8 @@ class MegaMoeWorkspace::State {
     mutable std::array<LayerGraphs, target_layers> target_graphs{};
     mutable std::array<LayerGraphs, detail::draft_layers> draft_graphs{};
     std::array<cudaStream_t, max_ranks> streams{};
-    std::unique_ptr<megamoe_detail::GemmCache, void (*)(megamoe_detail::GemmCache*)> gemm_cache{
-        megamoe_detail::create_gemm_cache(), megamoe_detail::destroy_gemm_cache};
+    std::array<std::unique_ptr<megamoe_detail::GemmCache, GemmCacheDeleter>, max_ranks> gemm_caches;
+    const RankLaunchPool* pool = nullptr;
     bool local_only() const noexcept {
         return parallel.tp > 1;
     }
@@ -388,15 +399,15 @@ class MegaMoeWorkspace::State {
             };
             const DeviceGuard guard(devices[i]);
             const auto [r1_l1, r1_l2] = routed_ops<Experts, TopK>(i, desc[i], devices[i], false);
-            megamoe_detail::prepare_routed_grouped_gemm(*gemm_cache, r1_l1);
-            megamoe_detail::prepare_routed_grouped_gemm(*gemm_cache, r1_l2);
+            megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[i], r1_l1);
+            megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[i], r1_l2);
             const auto [r2_l1, r2_l2] = routed_ops<Experts, TopK>(i, desc[i], devices[i], true);
-            megamoe_detail::prepare_routed_grouped_gemm(*gemm_cache, r2_l1);
-            megamoe_detail::prepare_routed_grouped_gemm(*gemm_cache, r2_l2);
+            megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[i], r2_l1);
+            megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[i], r2_l2);
             if (warm_shared) {
                 const auto [s_l1, s_l2] = shared_ops(i, desc[i], devices[i], round_cap);
-                megamoe_detail::prepare_shared_dense_gemm(*gemm_cache, s_l1);
-                megamoe_detail::prepare_shared_dense_gemm(*gemm_cache, s_l2);
+                megamoe_detail::prepare_shared_dense_gemm(*gemm_caches[i], s_l1);
+                megamoe_detail::prepare_shared_dense_gemm(*gemm_caches[i], s_l2);
             }
         }
     }
@@ -503,9 +514,9 @@ class MegaMoeWorkspace::State {
         megamoe_detail::launch_barrier_plan_gather(
             peers, a, bar, {rank, w.local_experts, TopK, base_ex, w.routed_inter, local_only()},
             small_disp, r.stream);
-        megamoe_detail::launch_routed_grouped_gemm(*gemm_cache, l1, r.stream);
+        megamoe_detail::launch_routed_grouped_gemm(*gemm_caches[rank], l1, r.stream);
         megamoe_detail::launch_swiglu_requant_routed(a, w.routed_inter, !use_2sm, r.stream);
-        megamoe_detail::launch_routed_grouped_gemm(*gemm_cache, l2, r.stream);
+        megamoe_detail::launch_routed_grouped_gemm(*gemm_caches[rank], l2, r.stream);
         megamoe_detail::launch_scatter_routed(peers, a, TopK, !use_2sm, r.stream);
     }
     void launch_shared_rank(int rank, const LayerBinding& w, const FfnRank& r, int rows,
@@ -514,20 +525,21 @@ class MegaMoeWorkspace::State {
             return;
         const auto& a = buffers[rank].arena;
         const auto [l1, l2] = shared_ops(rank, w, r.device, rows);
-        megamoe_detail::launch_shared_dense_gemm(*gemm_cache, l1, stream);
+        megamoe_detail::launch_shared_dense_gemm(*gemm_caches[rank], l1, stream);
         megamoe_detail::launch_swiglu_requant_shared(a, rows, w.shared_inter, dynamic_rows, stream);
-        megamoe_detail::launch_shared_dense_gemm(*gemm_cache, l2, stream);
+        megamoe_detail::launch_shared_dense_gemm(*gemm_caches[rank], l2, stream);
     }
     template <int Experts, int TopK>
     void prepare_rank_capture(int rank, const LayerBinding& w, const FfnRank& r, int bucket) const {
         const DeviceGuard guard(r.device);
-        const auto [rl1, rl2] = routed_ops<Experts, TopK>(rank, w, r.device, false);
-        megamoe_detail::prepare_routed_grouped_gemm(*gemm_cache, rl1);
-        megamoe_detail::prepare_routed_grouped_gemm(*gemm_cache, rl2);
+        const int est_active = local_only() ? std::max(1, bucket) : round_cap * parallel.dp;
+        const auto [rl1, rl2] = routed_ops<Experts, TopK>(rank, w, r.device, false, est_active);
+        megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[rank], rl1);
+        megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[rank], rl2);
         if (bucket > 0) {
             const auto [sl1, sl2] = shared_ops(rank, w, r.device, bucket);
-            megamoe_detail::prepare_shared_dense_gemm(*gemm_cache, sl1);
-            megamoe_detail::prepare_shared_dense_gemm(*gemm_cache, sl2);
+            megamoe_detail::prepare_shared_dense_gemm(*gemm_caches[rank], sl1);
+            megamoe_detail::prepare_shared_dense_gemm(*gemm_caches[rank], sl2);
         }
     }
     template <int Experts, int TopK>
@@ -621,7 +633,7 @@ class MegaMoeWorkspace::State {
         for (int i = 0; i < world; ++i)
             execs[i] = get_or_capture_graph<Experts, TopK>(graphs[i], i, desc[i], ranks[i],
                                                            buckets[i], peers);
-        for (int i = 0; i < world; ++i) {
+        par_ranks(pool, world, [&](int i) {
             const auto& r = ranks[i];
             const auto& buf = buffers[i];
             const DeviceGuard guard(r.device);
@@ -631,7 +643,7 @@ class MegaMoeWorkspace::State {
                 buf.last_req_rows = r.rows;
             }
             check_cuda(cudaGraphLaunch(execs[i], r.stream));
-        }
+        });
         return true;
     }
     template <int Experts, int TopK>
@@ -647,7 +659,7 @@ class MegaMoeWorkspace::State {
         const bool use_2sm = (active * TopK) >= (56 * Experts);
         const bool small_disp = (active * TopK) <= 8192;
         const PeerTable peers = make_peers();
-        for (int i = 0; i < world; ++i) {
+        par_ranks(pool, world, [&](int i) {
             const auto& sl = slices[i];
             const auto& r = ranks[i];
             const auto& buf = buffers[i];
@@ -659,38 +671,20 @@ class MegaMoeWorkspace::State {
                     {sl.rows, sl.first, TopK, false, true}, r.stream);
                 check_cuda(cudaEventRecord(buf.shared_fork, r.stream));
             }
-        }
-        for (int i = 0; i < world; ++i) {
-            const DeviceGuard guard(ranks[i].device);
-            const auto& buf = buffers[i];
-            launch_routed_rank<Experts, TopK>(i, desc[i], ranks[i], peers, {false, slices[i].rows},
-                                              use_2sm, active, small_disp);
+            launch_routed_rank<Experts, TopK>(i, desc[i], r, peers, {false, sl.rows}, use_2sm,
+                                              active, small_disp);
             if (!local_only())
-                megamoe_detail::launch_p2p_barrier(peers, i, buf.arena, false, -1, ranks[i].stream);
-        }
-        for (int i = 0; i < world; ++i) {
-            const auto& sl = slices[i];
-            if (sl.rows == 0)
-                continue;
-            const auto& r = ranks[i];
-            const auto& buf = buffers[i];
-            const DeviceGuard guard(r.device);
-            check_cuda(cudaStreamWaitEvent(buf.shared_stream, buf.shared_fork, 0));
-            launch_shared_rank(i, desc[i], r, sl.rows, buf.shared_stream, false);
-            check_cuda(cudaEventRecord(buf.shared_join, buf.shared_stream));
-        }
-        for (int i = 0; i < world; ++i) {
-            const auto& sl = slices[i];
-            if (sl.rows == 0)
-                continue;
-            const auto& r = ranks[i];
-            const auto& buf = buffers[i];
-            const DeviceGuard guard(r.device);
-            check_cuda(cudaStreamWaitEvent(r.stream, buf.shared_join, 0));
-            megamoe_detail::launch_combine_reduce(
-                buf.arena, r.output, sl.rows,
-                combine_cfg(i, desc[i], {sl.output, TopK, Experts, false}), r.stream);
-        }
+                megamoe_detail::launch_p2p_barrier(peers, i, buf.arena, false, -1, r.stream);
+            if (sl.rows != 0) {
+                check_cuda(cudaStreamWaitEvent(buf.shared_stream, buf.shared_fork, 0));
+                launch_shared_rank(i, desc[i], r, sl.rows, buf.shared_stream, false);
+                check_cuda(cudaEventRecord(buf.shared_join, buf.shared_stream));
+                check_cuda(cudaStreamWaitEvent(r.stream, buf.shared_join, 0));
+                megamoe_detail::launch_combine_reduce(
+                    buf.arena, r.output, sl.rows,
+                    combine_cfg(i, desc[i], {sl.output, TopK, Experts, false}), r.stream);
+            }
+        });
     }
     template <int Experts, int TopK>
     void forward_tail(const LayerDesc& desc, std::span<const FfnRank> ranks,
@@ -762,7 +756,7 @@ class MegaMoeWorkspace::State {
         std::array<FfnRoutes, max_ranks> routes{};
         std::array<int, max_ranks> rows{};
         std::array<int, max_ranks> cap{};
-        for (int i = 0; i < world; ++i) {
+        par_ranks(pool, world, [&](int i) {
             const auto& r = ranks[i];
             rows[i] = r.rows;
             cap[i] = r.output_capacity;
@@ -775,7 +769,7 @@ class MegaMoeWorkspace::State {
                 };
                 launch_ffn_gate(r, routes[i]);
             }
-        }
+        });
         if (local_only()) {
             for (int s = 0; s < rows[0]; s += round_cap) {
                 std::array<MegaExpertSlice, max_ranks> slices{};
@@ -814,7 +808,8 @@ MegaMoeWorkspace::MegaMoeWorkspace(std::span<const int> devices,
         {geom.max_local_experts, geom.round_cap * parallel.dp, devices[0], sm_count});
     const size_t bytes = layout_arena(nullptr, geom, cutlass_ws).total_bytes;
     for (int i = 0; i < world; ++i)
-        state_->streams[i] = streams[i];
+        state_->streams[i] = streams[i],
+        state_->gemm_caches[i].reset(megamoe_detail::create_gemm_cache());
     for (int i = 0; i < world; ++i) {
         const DeviceGuard guard(devices[i]);
         auto& buf = state_->buffers[i];
@@ -896,6 +891,9 @@ void MegaMoeWorkspace::set_req_rows(int rank, cudaStream_t stream, int rows) con
     check_cuda(cudaMemcpyAsync(buf.arena.req_rows, buf.pinned_table + rows, sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
     buf.last_req_rows = rows;
+}
+void MegaMoeWorkspace::set_launch_pool(const RankLaunchPool* pool) const noexcept {
+    state_->pool = pool;
 }
 void enable_mega_moe_peers(std::span<const int> devices) {
     for (const int dev : devices) {

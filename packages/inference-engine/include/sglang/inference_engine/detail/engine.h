@@ -33,6 +33,8 @@ struct DepOptions {
     int32_t mtp_steps = 5;
     int32_t cuda_graphs = 0;
     int32_t mixed_prefill_cap = 0;
+    int32_t max_decode_debt = -1;
+    int32_t max_prefill_hold = -1;
 };
 struct SchedulerOptions {
     EngineConfig config{};

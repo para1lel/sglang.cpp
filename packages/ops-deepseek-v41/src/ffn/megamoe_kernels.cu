@@ -21,6 +21,8 @@ constexpr int dispatch_smem_cap = 8192;
 constexpr float swiglu_limit = 10.0F;
 constexpr unsigned persistent_blocks = 592;
 constexpr unsigned gather_threads = 320;
+constexpr unsigned gather_v8_blocks = 1184;
+constexpr unsigned gather_v8_threads = 160;
 struct RequantDest {
     uint8_t* fp8;
     uint8_t* sf;
@@ -50,6 +52,19 @@ __device__ __forceinline__ uint4 ld_global_nc_256b(const uint4* ptr) {
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
     return v;
+}
+__device__ __forceinline__ void ld_global_nc_256b_v8(const uint4* ptr, uint4& a, uint4& b) {
+    asm volatile("ld.global.nc.L2::256B.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w), "=r"(b.x), "=r"(b.y), "=r"(b.z),
+                   "=r"(b.w)
+                 : "l"(ptr));
+}
+__device__ __forceinline__ void st_global_v8(uint4* ptr, uint4 a, uint4 b) {
+    asm volatile("st.global.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                 :
+                 : "l"(ptr), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(b.z),
+                   "r"(b.w)
+                 : "memory");
 }
 __device__ __forceinline__ uint32_t ld_global_nc_u32(const uint32_t* ptr) {
     uint32_t v = 0;
@@ -535,7 +550,17 @@ __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
                             (static_cast<size_t>(m.src_row) * vec_cols);
         auto* dst_v =
             reinterpret_cast<uint4*>(arena.grouped_x_fp8) + (static_cast<size_t>(slot) * vec_cols);
-        dst_v[tid] = ld_global_nc_256b(src_v + tid);
+        const int off = tid * 2;
+        if (((reinterpret_cast<uintptr_t>(src_v) | reinterpret_cast<uintptr_t>(dst_v)) & 31U) ==
+            0U) {
+            uint4 a{};
+            uint4 b{};
+            ld_global_nc_256b_v8(src_v + off, a, b);
+            st_global_v8(dst_v + off, a, b);
+        } else {
+            dst_v[off] = ld_global_nc_256b(src_v + off);
+            dst_v[off + 1] = ld_global_nc_256b(src_v + off + 1);
+        }
         if (tid < s_vec_l1) {
             const auto* src_s4 = reinterpret_cast<const uint32_t*>(
                 peers.x_sf[m.src_rank] + (static_cast<size_t>(m.src_row) * s_cols_l1));
@@ -546,6 +571,7 @@ __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
                 ld_global_nc_u32(src_s4 + tid);
         }
     }
+    __syncthreads();
     pdl_trigger();
 }
 __device__ void swiglu_requant_row(const __nv_bfloat16* l1_row, RequantDest dst, int inter) {
@@ -602,6 +628,7 @@ __global__ void swiglu_requant_routed(RankArena arena, int inter) {
             arena.grouped_act_sf + (static_cast<size_t>(m.sf_blk_off) * scale_rows * s_cols);
         swiglu_requant_row(l1, {fp8, sf, m.local_row}, inter);
     }
+    __syncthreads();
     pdl_trigger();
 }
 struct SharedSwigluArgs {
@@ -736,13 +763,13 @@ cudaError_t launch_barrier_plan_gather(const PeerTable* peers, const RankArena* 
                 launch_pdl(assign_routed_multi, dim3(128), dim3(256), stream, *peers, *arena, cfg);
             e != cudaSuccess)
             return e;
-        return launch_pdl(gather_dispatched_tokens, dim3(persistent_blocks), dim3(gather_threads),
+        return launch_pdl(gather_dispatched_tokens, dim3(gather_v8_blocks), dim3(gather_v8_threads),
                           stream, *peers, *arena);
     }
     barrier_plan_routed_dispatch<<<1, 512, 0, stream>>>(*peers, *arena, bar, cfg);
     if (const auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
-    return launch_pdl(gather_dispatched_tokens, dim3(persistent_blocks), dim3(gather_threads),
+    return launch_pdl(gather_dispatched_tokens, dim3(gather_v8_blocks), dim3(gather_v8_threads),
                       stream, *peers, *arena);
 }
 cudaError_t launch_swiglu_requant_routed(const RankArena* arena, int32_t inter, cudaStream_t stream,

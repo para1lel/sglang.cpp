@@ -846,6 +846,10 @@ void MnnvlAllReduce::init_lamport() {
     const std::size_t ts_req =
         num_ranks == kTp2Ranks ? kTp2TwoshotBufferBytes : kTp4TwoshotBufferBytes;
     twoshot_supported = per >= ts_req;
+    if (num_ranks == kTp2Ranks && twoshot_supported) {
+        const std::size_t cap_rows = (per / kRowBytes) & ~std::size_t{1};
+        twoshot_max_elements = std::min(kTp2TwoshotMaxRows, cap_rows) * kTokenDim;
+    }
     const auto foff = round_up(usable, kBufferAlignment);
     const CallerDevice scope;
     for (int r = 0; r < num_ranks; ++r) {
@@ -923,8 +927,12 @@ void MnnvlAllReduce::allreduce_bf16(void* const bufs[], const cudaStream_t ss[],
             if (two_shot) {
                 const int slice = (toks * kRowPacks) / num_ranks;
                 const int bdim = toks <= 192 ? 128 : kTp4TsMaxBlock;
-                const int gcap =
-                    std::min(max_twoshot_blocks, toks <= 288 ? min_mps : (2 * min_mps));
+                int mult = 4;
+                if (toks <= 288)
+                    mult = 1;
+                else if (toks <= 512)
+                    mult = 2;
+                const int gcap = std::min(max_twoshot_blocks, mult * min_mps);
                 const int gx = std::min(gcap, std::max(1, (slice + bdim - 1) / bdim));
                 cudaLaunchAttribute attr{};
                 attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;

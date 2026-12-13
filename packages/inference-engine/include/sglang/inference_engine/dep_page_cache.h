@@ -73,6 +73,9 @@ class DepPageCache {
     void compute_suffix_keys(DepPrefix base, std::span<const int> toks, std::string_view salt,
                              int start_page, int page_count,
                              std::vector<SglangKvKeyV1>& out_keys) const;
+    static void extend_suffix_keys(const SglangKvKeyV1& prev_key, std::span<const int> toks,
+                                   int start_page, int page_count,
+                                   std::vector<SglangKvKeyV1>& out_keys);
     DepPrefix install_external_pages(DepPrefix base, std::span<const int> toks,
                                      std::string_view salt, std::span<const int32_t> phys_ids,
                                      std::vector<int32_t>& installed_chain);

@@ -517,6 +517,9 @@ DevicePoolScope::DevicePoolScope(const DevicePools& pools) noexcept
 DevicePoolScope::~DevicePoolScope() {
     active_pools() = previous_;
 }
+const DevicePools* current_device_pools() noexcept {
+    return active_pools();
+}
 size_t workspace_backing_bytes(size_t bytes) noexcept {
     constexpr size_t a = SGLANG_GPU_ARENA_ALIGNMENT;
     return ((bytes + a - 1) / a) * a;
@@ -703,6 +706,28 @@ PinnedStaging& PinnedStaging::operator=(PinnedStaging&& other) noexcept {
     std::swap(cur, other.cur);
     return *this;
 }
+void PinnedStaging::reserve(PinnedAlloc req) {
+    for (auto& s : slots) {
+        if (s.busy && s.done != nullptr) {
+            const DeviceGuard guard(s.dev);
+            check_cuda(cudaEventSynchronize(s.done));
+            s.busy = false;
+        }
+        if (req.bytes > s.cap) {
+            const size_t prev = s.cap;
+            if (s.ptr != nullptr)
+                static_cast<void>(cudaFreeHost(s.ptr)), s.ptr = nullptr, s.cap = 0;
+            const size_t alloc = std::max({req.bytes, prev * 2, size_t{1U} << 20});
+            check_cuda(cudaMallocHost(&s.ptr, alloc));
+            s.cap = alloc;
+        }
+        if (s.done == nullptr) {
+            const DeviceGuard guard(req.dev);
+            check_cuda(cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming));
+            s.dev = req.dev;
+        }
+    }
+}
 uint8_t* PinnedStaging::acquire(PinnedAlloc req) {
     auto& s = slots[cur];
     cur ^= 1U;
@@ -717,9 +742,10 @@ uint8_t* PinnedStaging::acquire(PinnedAlloc req) {
         s.busy = false;
     }
     if (req.bytes > s.cap) {
+        const size_t prev = s.cap;
         if (s.ptr != nullptr)
             static_cast<void>(cudaFreeHost(s.ptr)), s.ptr = nullptr, s.cap = 0;
-        const size_t alloc = std::max(req.bytes, size_t{65536});
+        const size_t alloc = std::max({req.bytes, prev * 2, size_t{1U} << 20});
         check_cuda(cudaMallocHost(&s.ptr, alloc));
         s.cap = alloc;
     }

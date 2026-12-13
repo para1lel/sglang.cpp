@@ -30,6 +30,7 @@ inline constexpr std::size_t kTokenDim = 5120;
 inline constexpr std::size_t kRnMaxRows = 80;
 inline constexpr std::size_t kTp2OneshotRows = 144;
 inline constexpr std::size_t kTp2TwoshotRows = 384;
+inline constexpr std::size_t kTp2TwoshotMaxRows = 8192;
 inline constexpr std::size_t kTp4OneshotRows = 64;
 inline constexpr std::size_t kTp4TwoshotRows = 384;
 inline constexpr std::size_t kElementSize = sizeof(__nv_bfloat16);

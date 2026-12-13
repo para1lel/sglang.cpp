@@ -45,6 +45,10 @@ void log_cleanup_error(const char* context, const std::exception& e) noexcept {
     static_cast<void>(std::fputs(e.what(), stderr));
     static_cast<void>(std::fputc('\n', stderr));
 }
+template <class F> void par_ranks(const RankLaunchPool* pool, int world, const F& fn) {
+    RankLaunchPool::dispatch(
+        pool, world, [](int r, const void* p) { (*static_cast<const F*>(p))(r); }, &fn);
+}
 }
 bool target_can_fuse_ffn_post(TargetFfnFuseCtx c) noexcept {
     const i32 nxt = c.layer + 1;
@@ -448,26 +452,30 @@ sz TargetRankState::device_bytes() const noexcept {
 }
 void TargetState::synchronize() const {
     std::exception_ptr failure;
-    const auto drain = [&](const auto& work) {
+    try {
+        par_ranks(pool.get(), world_size, [&](int i) {
+            if (ranks[i])
+                ranks[i]->stream.synchronize();
+        });
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (engram) {
         try {
-            work.synchronize();
+            engram->synchronize();
         } catch (...) {
             if (!failure)
                 failure = std::current_exception();
         }
-    };
-    for (const auto& r : ranks)
-        if (r)
-            drain(r->stream);
-    if (engram)
-        drain(*engram);
+    }
     if (failure)
         std::rethrow_exception(failure);
 }
 void TargetState::apply_engram(i32 l) const {
-    for (int i = 0; i < world_size; ++i)
+    par_ranks(pool.get(), world_size, [&](int i) {
         if (const auto& r = ranks[i]; r->rows != 0)
             r->apply_engram(l, r->has_img ? ptr<uint16_t>(r->img_rows) : nullptr, r->rows);
+    });
 }
 FfnRank TargetState::run_layer_attn(TargetRankState& r, TargetLayerSlot slot) {
     const bool ret = slot.ret_dec;
@@ -501,37 +509,38 @@ bool TargetState::try_launch_fused_graph(const TargetForwardPrep& p) const {
         if (!r.gstorage || r.gstorage != r.graph_size())
             return false;
     }
-    for (int i = 0; i < world_size; ++i)
-        mega_ffn->set_req_rows(i, ranks[i]->stream.get(), ranks[i]->rows);
-    for (int i = 0; i < world_size; ++i) {
+    par_ranks(pool.get(), world_size, [&](int i) {
         const auto& r = *ranks[i];
+        mega_ffn->set_req_rows(i, r.stream.get(), r.rows);
         const DecodeGraph* g = p.bkts[i] == nullptr
                                    ? r.empty_graph.get()
                                    : (p.ret_dec[i] ? p.bkts[i]->graph_ret : p.bkts[i]->graph).get();
         g->launch();
-    }
+    });
     return true;
 }
 void TargetState::run_eager_layers(const TargetForwardPrep& p) const {
     for (i32 l = 0; l < kLayers; ++l) {
-        if (l == 1 || l == 14)
-            apply_engram(l);
         std::array<FfnRank, kMaxRanks> ffn{};
-        for (int i = 0; i < world_size; ++i)
-            ffn[i] = run_layer_attn(*ranks[i], {l, p.brows[i], p.ret_dec[i]});
+        par_ranks(pool.get(), world_size, [&](int i) {
+            auto& r = *ranks[i];
+            if ((l == 1 || l == 14) && r.rows != 0)
+                r.apply_engram(l, r.has_img ? ptr<uint16_t>(r.img_rows) : nullptr, r.rows);
+            ffn[i] = run_layer_attn(r, {l, p.brows[i], p.ret_dec[i]});
+        });
         mega_ffn->forward(l, std::span(ffn).first(as<sz>(world_size)));
         const bool solo = l + 1 == 1 || l + 1 == 14 || l + 1 == kLayers;
-        for (int i = 0; i < world_size; ++i) {
+        par_ranks(pool.get(), world_size, [&](int i) {
             const auto& r = ranks[i];
             if (r->rows == 0)
-                continue;
+                return;
             const auto n = std::max(p.brows[i], r->rows);
             if (target_can_fuse_ffn_post({l, n, p.brows[i] != 0, r->draft != nullptr}))
-                continue;
+                return;
             const DeviceGuard g(r->dev);
             ck(mhc_post(r->work.out.data(), r->work.res.data(), ptr<float>(r->work.fmix),
                         r->work.res.data(), n, kH, r->stream.get(), solo));
-        }
+        });
     }
 }
 TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
@@ -556,6 +565,8 @@ TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
     const auto s_span = std::span(st).first(as<sz>(world));
     state_->engram = std::make_unique<Engram>(tok, w_span, d_span, cfg.max_rows, *api.comm, group);
     state_->mega_ffn = std::make_unique<MegaMoeWorkspace>(d_span, s_span, cfg.draft, cfg.parallel);
+    state_->pool = std::make_unique<RankLaunchPool>(d_span);
+    state_->mega_ffn->set_launch_pool(state_->pool.get());
     for (int r = 0; r < world; ++r)
         state_->ranks[r]->mega_ffn = state_->mega_ffn.get(),
         state_->ranks[r]->engram = state_->engram.get();
@@ -568,7 +579,8 @@ TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
     if (cfg.draft) {
         std::array<DraftModel*, kMaxRanks> drafts{};
         for (int r = 0; r < world; ++r)
-            drafts[r] = state_->ranks[r]->draft.get();
+            drafts[r] = state_->ranks[r]->draft.get(),
+            drafts[r]->set_launch_pool(state_->pool.get());
         DraftModel::bind_ffn(*state_->mega_ffn, std::span(drafts).first(as<sz>(world)));
     }
     state_->query_mnnvl_handles();
@@ -594,7 +606,8 @@ void TargetModel::reserve_workspace(i32 rows) {
             r->samp_tok.reserve(d, sizeof(PinnedSamples::tokens)),
             r->samp_tile.reserve(d, ordinary_sampling_tile_bytes(kLanes)),
             r->vision = std::make_unique<VisionEncoder>(*r->rw), r->vision->reserve_workspace(),
-            r->attn.reserve_workspace(rows, s), r->reserve_scores(target_prompt_score_rows);
+            r->attn.reserve_workspace(rows, s), r->reserve_scores(target_prompt_score_rows),
+            r->tok_staging.reserve({d, align16(n * 4) + (n * engram_lookbacks * 4)});
         if (r->tp_size == 1 || r->rank == 0) {
             if (!r->host_scores) {
                 constexpr sz ib = as<sz>(kBatch) * 4;
@@ -691,12 +704,12 @@ void TargetModel::prepare_attention(std::span<const TargetAttentionSpec> specs, 
                            r.attn.can_replay_retained_decode(n, as<sz>(n), b.lanes);
         }
     }
-    for (int i = 0; i < world; ++i) {
+    par_ranks(state_->pool.get(), world, [&](int i) {
         auto& r = *state_->ranks[i];
         const DeviceGuard g(r.dev);
         r.select_work(p.bkts[i] != nullptr);
         r.attn.prepare(specs[i].lanes, r.stream.get(), p.brows[i], p.bkts[i] != nullptr);
-    }
+    });
     p.valid = true;
     state_->prep = p;
 }
@@ -706,7 +719,7 @@ const TargetRankBatch& rank_batch(std::span<const TargetRankBatch> batches, bool
 }
 void embed_fallback_ranks(TargetState& st, const TargetForwardPrep& p,
                           std::span<const TargetRankBatch> batches, bool tp) {
-    for (int i = 0; i < st.world_size; ++i) {
+    par_ranks(st.pool.get(), st.world_size, [&](int i) {
         auto& r = *st.ranks[i];
         const auto& b = rank_batch(batches, tp, i);
         if (r.rows != 0) {
@@ -714,7 +727,7 @@ void embed_fallback_ranks(TargetState& st, const TargetForwardPrep& p,
             r.prefetch_engram(r.rows);
             r.embed_tokens(std::max(r.rows, p.brows[i]), b.images);
         }
-    }
+    });
 }
 }
 void TargetModel::forward(std::span<const TargetRankBatch> batches, bool pure_graph) {
@@ -734,10 +747,10 @@ void TargetModel::forward(std::span<const TargetRankBatch> batches, bool pure_gr
     }
     const auto p = std::exchange(state_->prep, {});
     try {
-        for (int i = 0; i < world; ++i) {
+        par_ranks(state_->pool.get(), world, [&](int i) {
             const auto& b = rank_batch(batches, tp, i);
             state_->ranks[i]->prepare_tokens(b, p.brows[i], p.all_fused && !b.tokens.empty());
-        }
+        });
         if (p.all_fused) {
             if (tp ? state_->try_launch_tp_graph(p) : state_->try_launch_fused_graph(p))
                 return;

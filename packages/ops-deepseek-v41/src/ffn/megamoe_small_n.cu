@@ -16,6 +16,7 @@ constexpr int kTileK = 128;
 constexpr int kMaxExperts = 384;
 constexpr int kThreads = 192;
 constexpr int kSmallNMaxN = 384;
+constexpr int kSmallNLargeKMaxN = 64;
 int32_t set_small_n_err(SglangErrorV1* err, const std::string& msg) noexcept {
     if (err != nullptr) {
         const size_t n = std::min(msg.size(), sizeof(err->message) - 1);
@@ -395,6 +396,7 @@ __device__ __forceinline__ void run_mma(CompactShared<TileN, Stages, KSub>& sh, 
             const int sub_cnt = min(KSub, dims.k_tiles - kt);
             bar_wait(bar_addr(&sh.tma_bar[stage]), cons_phase);
             bar_wait(bar_addr(&sh.b_bar[stage]), cons_phase);
+            cuda::ptx::tcgen05_fence_after_thread_sync();
 #pragma unroll
             for (int ks = 0; ks < KSub; ++ks) {
                 if (ks < sub_cnt)
@@ -611,7 +613,7 @@ bool routed_small_n_eligible(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept
     if (op.use_2sm != 0 || op.experts <= 0 || op.experts > kMaxExperts || op.m <= 0 ||
         op.m % kTileM != 0 || op.k <= 0 || op.k % kTileK != 0 || op.sm_count <= 0)
         return false;
-    if (op.k > 1024)
+    if (op.k > 5120)
         return false;
     if (op.weight == nullptr || op.weight_scales == nullptr || op.tokens_per_expert == nullptr ||
         op.act_ptrs == nullptr || op.act_scale_ptrs == nullptr || op.out_ptrs == nullptr)
@@ -629,6 +631,11 @@ int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept 
         top_k = global_experts <= 128 ? 3 : 6;
     const int64_t avg_x16 =
         (static_cast<int64_t>(op.max_n) * top_k * 16) / static_cast<int64_t>(global_experts);
+    if (op.k > 1024) {
+        if (op.experts != global_experts || op.max_n > kSmallNLargeKMaxN || avg_x16 > 24)
+            return 0;
+        return 1;
+    }
     if (avg_x16 <= 48)
         return 1;
     if (avg_x16 <= 96)

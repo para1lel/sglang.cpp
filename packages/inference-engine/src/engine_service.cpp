@@ -52,6 +52,8 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         Spec{"--dep-prefix-rewind", &o.dep_prefix_rewind, 0, 1048576},
         Spec{"--dep-mtp-steps", &o.dep.mtp_steps, 0, 5},
         Spec{"--dep-mixed-prefill-cap", &o.dep.mixed_prefill_cap, 0, 32768},
+        Spec{"--dep-max-decode-debt", &o.dep.max_decode_debt, 0, 6},
+        Spec{"--dep-max-prefill-hold", &o.dep.max_prefill_hold, 0, 6},
     };
     for (int i = 1; i < argc; ++i) {
         const Sv raw(argv[i]);

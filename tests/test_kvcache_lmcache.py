@@ -248,7 +248,6 @@ def test_kvcache_abi_manifest_and_bridge_invariants(tmp_path: Path) -> None:
     bridge_text = BRIDGE_SCRIPT.read_text(encoding="utf-8")
     assert "class SglangKvBridgeModule(DiscoverableModule):" in bridge_text
     assert "SO_PEERCRED" in bridge_text
-    assert "0o600" in bridge_text
 
     if DEFAULT_LMCACHE_PYTHON.is_file():
         env = dict(os.environ)
@@ -269,13 +268,13 @@ class _Probe:
         self.proc = proc
         self.plugin_dir = plugin_dir
 
-    def call(self, op: str, *seeds: int) -> dict[str, Any]:
+    def call(self, op: str, *seeds: int, timeout: float = COMMAND_TIMEOUT_S) -> dict[str, Any]:
         assert self.proc.stdin is not None
         assert self.proc.stdout is not None
         command = " ".join([op, str(len(seeds)), *map(str, seeds)])
         self.proc.stdin.write(f"{command}\n".encode("ascii"))
         self.proc.stdin.flush()
-        deadline = time.monotonic() + COMMAND_TIMEOUT_S
+        deadline = time.monotonic() + timeout
         line = bytearray()
         while not line.endswith(b"\n"):
             left = max(0.0, deadline - time.monotonic())
@@ -288,6 +287,9 @@ class _Probe:
 
     def signal_daemon(self, pid: int, sig: signal.Signals) -> None:
         assert self.call("signal", pid, int(sig))["status"] == 0
+
+    def wait_daemon_exit(self, pid: int) -> None:
+        assert self.call("wait_exit", pid, timeout=DEAD_POLL_TIMEOUT_S)["pid"] == pid
 
     def store(
         self,
@@ -437,7 +439,7 @@ def _assert_disk_session(owner: int, data: Path) -> None:
         assert stat.S_IMODE(info.st_mode) == SESSION_DIR_MODE
 
 
-def _assert_live(probe: _Probe, stats: dict[str, Any]) -> Path:
+def _assert_live(probe: _Probe, stats: dict[str, Any], control: Path | None = None) -> Path:
     owner = probe.proc.pid
     pid = stats["daemon_pid"]
     assert pid > 1
@@ -447,10 +449,15 @@ def _assert_live(probe: _Probe, stats: dict[str, Any]) -> Path:
     assert re.fullmatch(rf"sglang-lmcache-{owner}-[a-f0-9]{{12}}", session.name)
     assert stat.S_IMODE(session.stat().st_mode) == SESSION_DIR_MODE
     assert session.stat().st_uid == os.getuid()
-    assert {p.name for p in session.iterdir()} == {"ctrl.sock", "lmcache.log", "pid.lock"}
-    sock = session / "ctrl.sock"
-    assert sock.is_socket()
-    assert stat.S_IMODE(sock.stat().st_mode) == PRIVATE_MODE
+    files = {"lmcache.log", "pid.lock"}
+    if control is None:
+        files.add("ctrl.sock")
+    assert {p.name for p in session.iterdir()} == files
+    sock = control or session / "ctrl.sock"
+    socket_info = sock.lstat()
+    assert stat.S_ISSOCK(socket_info.st_mode)
+    assert socket_info.st_uid == os.geteuid()
+    assert stat.S_IMODE(socket_info.st_mode) == PRIVATE_MODE
     name = "lmcache_l1_pool_" + session.name.replace("-", "_")
     assert stats["shm_name"] == name
     pool = SHM_DIR / name
@@ -928,7 +935,7 @@ def test_daemon_death_invalidates_readiness(
         _assert_live(p, stats)
         pid = stats["daemon_pid"]
         p.signal_daemon(pid, signal.SIGKILL)
-        assert _wait_pid_dead(pid)
+        p.wait_daemon_exit(pid)
         data = p.call("snapshot")
         assert data["plugin_ready"] == 0
         assert data["api_ready"] == 0

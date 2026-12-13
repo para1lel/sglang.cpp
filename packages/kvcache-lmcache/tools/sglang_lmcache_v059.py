@@ -7,7 +7,6 @@ import logging
 import os
 import socket
 import struct
-import sys
 import threading
 import time
 from collections import Counter, deque
@@ -202,19 +201,14 @@ class SglangKvBridgeModule(DiscoverableModule):
             name="sglang-kv-accept",
             daemon=True,
         )
-        self._start(str(cfg["disk_dir"]), disk_capacity)
+        self._start(str(cfg["disk_dir"]), disk_capacity, int(cfg["socket_fd"]))
 
-    def _start(self, disk_dir: str, disk_capacity: int) -> None:
+    def _start(self, disk_dir: str, disk_capacity: int, socket_fd: int) -> None:
         with contextlib.ExitStack() as setup:
+            self._server_sock = setup.enter_context(socket.socket(fileno=socket_fd))
+            self._server_sock.set_inheritable(False)
             self._disk = DiskTier(disk_dir, disk_capacity, self._slot_bytes, on_fatal=self._fatal)
             setup.callback(self._disk.close)
-            self._server_sock = setup.enter_context(
-                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            )
-            self._server_sock.bind(str(self._socket_path))
-            self._socket_stat = self._socket_path.lstat()
-            setup.callback(self._unlink_socket)
-            self._socket_path.chmod(0o600)
             self._server_sock.listen(SOCKET_BACKLOG)
             self._spill_thread.start()
             setup.callback(self._stop_spills)
@@ -243,19 +237,9 @@ class SglangKvBridgeModule(DiscoverableModule):
         status["socket_path"] = str(self._socket_path)
         return {"sglang_kv_bridge": status}
 
-    def _unlink_socket(self) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            if os.path.samestat(self._socket_stat, self._socket_path.lstat()):
-                self._socket_path.unlink()
-
-    def _fatal(self) -> None:
-        with self._lock:
-            self._stop_event.set()
-            self._lock.notify_all()
-        try:
-            LOGGER.critical("Fatal LMCache bridge failure (%r)", sys.exc_info()[1])
-        finally:
-            os._exit(1)
+    @staticmethod
+    def _fatal() -> None:
+        os._exit(1)
 
     def _stop_spills(self) -> None:
         self._stop_event.set()
@@ -277,7 +261,6 @@ class SglangKvBridgeModule(DiscoverableModule):
         self._stop_spills()
         for worker in clients:
             worker.join()
-        self._unlink_socket()
         self._disk.close()
 
     def _accept_loop(self) -> None:

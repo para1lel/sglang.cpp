@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import runpy
+import signal
+import stat
 import sys
 import threading
 import time
@@ -54,6 +56,9 @@ static pthread_t submitter;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static int arrived;
+static int released;
+static int retired;
+static int late_callbacks;
 static Request requests[2];
 
 static int json_sink(void* unused, SglangStringV1 chunk) {
@@ -126,6 +131,29 @@ static void done(void* user, int32_t status, uint32_t completed) {
     r->completed = completed;
 }
 
+static int await_flag(int* flag) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += TIMEOUT_MS / 1000;
+    int rc = 0;
+    while (!*flag && rc == 0) rc = pthread_cond_timedwait(&cv, &mu, &deadline);
+    return rc;
+}
+
+static void held_done(void* user, int32_t status, uint32_t completed) {
+    pthread_mutex_lock(&mu);
+    if (retired) {
+        ++late_callbacks;
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    arrived = 1;
+    pthread_cond_broadcast(&cv);
+    if (await_flag(&released)) status = SGLANG_KVCACHE_TIMEOUT;
+    done(user, status, completed);
+    pthread_mutex_unlock(&mu);
+}
+
 static int exact_load(const Request* r) {
     uint8_t expected[PAGE_BYTES];
     if (r->completed > r->count) return 0;
@@ -148,16 +176,18 @@ static int unpublished(Request* r) {
 
 static int transfer(const char* op, uint32_t count) {
     const int pair = strcmp(op, "pair") == 0;
+    const int hold = strcmp(op, "hold") == 0;
     const int timed = strcmp(op, "timed") == 0;
     const int sync = timed || strcmp(op, "load") == 0;
-    const int load = sync || strcmp(op, "async") == 0;
+    const int load = sync || hold || strcmp(op, "async") == 0;
     const int wait = strcmp(op, "store") != 0;
-    const int total = pair ? 2 : 1;
-    if (count == 0 || count > MAX_PAGES || (pair && count != 2)) return -1;
+    const int total = pair || hold ? 2 : 1;
+    if (count == 0 || count > MAX_PAGES || (total == 2 && count != 2)) return -1;
     arrived = 0;
+    if (hold) released = retired = 0;
     for (int i = 0; i < total; ++i) {
         Request* r = &requests[i];
-        r->count = pair ? 1U : count;
+        r->count = total == 2 ? 1U : count;
         r->overlap = pair;
         r->fail = strcmp(op, "fail") == 0;
         r->status = -1;
@@ -181,7 +211,8 @@ static int transfer(const char* op, uint32_t count) {
                 r->submit = api->load_sync(ctx, &req, &r->completed, &err);
                 r->status = r->submit;
             } else {
-                r->submit = api->load_async(ctx, &req, done, r, &err);
+                r->submit = api->load_async(ctx, &req, hold ? held_done : done, r, &err);
+                if (hold && r->submit != SGLANG_KVCACHE_OK) return -1;
             }
         } else {
             SglangKvStoreReqV1 req = {r->keys, r->pages, r->count, PAGE_BYTES,
@@ -189,6 +220,13 @@ static int transfer(const char* op, uint32_t count) {
             r->submit = api->store_async(ctx, &req, done, r, &err);
             if (pair && (r->submit != 0 || (i == 0 && !unpublished(r)))) return -1;
         }
+    }
+    if (hold) {
+        pthread_mutex_lock(&mu);
+        int rc = await_flag(&arrived);
+        pthread_mutex_unlock(&mu);
+        printf("{\"status\":%d}\n", rc);
+        return 0;
     }
     if (!sync && requests[0].submit == 0 && api->drain(ctx, TIMEOUT_MS, &err) != 0) return -1;
     printf("{\"results\":[");
@@ -199,6 +237,60 @@ static int transfer(const char* op, uint32_t count) {
                i ? "," : "", r->submit, r->status, r->completed, r->callbacks,
                r->inline_callback, r->waits, !load || exact_load(r));
     }
+    puts("]}");
+    return 0;
+}
+
+typedef struct {
+    int status;
+    int callbacks[2];
+} Recovery;
+
+static void* clear_on_request_thread(void* user) {
+    Recovery* result = user;
+    result->status = api->clear(ctx, NULL);
+    pthread_mutex_lock(&mu);
+    retired = 1;
+    for (int i = 0; i < 2; ++i) result->callbacks[i] = requests[i].callbacks;
+    pthread_mutex_unlock(&mu);
+    return NULL;
+}
+
+static int await_clear(void) {
+    uint8_t dst[PAGE_BYTES];
+    SglangKvLoadReqV1 req = {requests[0].keys, dst, 1, PAGE_BYTES, 100, 0};
+    const struct timespec delay = {0, 1000000};
+    for (int i = 0; i < 5000; ++i) {
+        uint32_t count;
+        int rc = api->load_sync(ctx, &req, &count, NULL);
+        if (rc != SGLANG_KVCACHE_ERROR) return rc;
+        nanosleep(&delay, NULL);
+    }
+    return SGLANG_KVCACHE_TIMEOUT;
+}
+
+static int recover(void) {
+    Recovery result = {0};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, clear_on_request_thread, &result)) return -1;
+    int admission = await_clear();
+    int concurrent = admission == SGLANG_KVCACHE_BUSY ? api->clear(ctx, NULL) : -1;
+    int drain = api->drain(ctx, 20, NULL);
+    pthread_mutex_lock(&mu);
+    released = 1;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    if (pthread_join(thread, NULL)) return -1;
+    printf("{\"status\":%d,\"admission\":%d,\"concurrent\":%d,\"drain\":%d,\"results\":[",
+           result.status, admission, concurrent, drain);
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < 2; ++i) {
+        const Request* r = &requests[i];
+        printf("%s{\"callbacks\":%d,\"status\":%d,\"completed\":%u,\"exact\":%d}",
+               i ? "," : "", result.callbacks[i], r->status, r->completed,
+               r->callbacks == 1 && exact_load(r));
+    }
+    pthread_mutex_unlock(&mu);
     puts("]}");
     return 0;
 }
@@ -232,8 +324,16 @@ static int serve(void) {
             printf("{\"status\":%d}\n", plugin->quiesce(instance, &err));
         } else if (strcmp(command, "clear") == 0) {
             printf("{\"status\":%d}\n", api->clear(ctx, &err));
+        } else if (strcmp(command, "recover") == 0) {
+            if (recover()) return 1;
         } else if (strcmp(command, "signal") == 0) {
             printf("{\"status\":%d}\n", signal_daemon(count));
+        } else if (strcmp(command, "wait_exit") == 0) {
+            pid_t pid;
+            siginfo_t status = {0};
+            if (count != 1 || scanf("%d", &pid) != 1 || pid <= 1) return 1;
+            if (waitid(P_PID, (id_t)pid, &status, WEXITED | WNOWAIT) != 0) return 1;
+            printf("{\"pid\":%d}\n", status.si_pid);
         } else if (transfer(command, count)) {
             return 1;
         }
@@ -261,6 +361,10 @@ int main(int argc, const char* const* argv) {
     if (instance) {
         if (plugin->quiesce(instance, &err)) rc = 1;
         if (plugin->stop(instance, &err)) rc = 1;
+        if (late_callbacks) {
+            fprintf(stderr, "%d callbacks after CLEAR returned\n", late_callbacks);
+            rc = 1;
+        }
     }
     dlclose(dl);
     return rc;
@@ -312,8 +416,40 @@ class _SpillBarrier:
             return None
         return name
 
+    def _interrupt_reply(self, frame: FrameType, event: str) -> None:
+        if event != "call" or frame.f_code.co_name != "_send_frame":
+            return
+        target = "OP_CLEAR" if self.mode == "lost" else "OP_HELLO"
+        if (
+            not frame.f_code.co_filename.endswith("sglang_lmcache_v059.py")
+            or frame.f_locals["op"] != frame.f_globals[target]
+            or frame.f_locals["status"] != frame.f_globals["STATUS_OK"]
+            or not (self.root / "armed").exists()
+        ):
+            return
+        self.finished = True
+        if self.mode == "lost":
+            (self.root / "generation").write_bytes(frame.f_locals["payload"])
+            raise ConnectionResetError("Interrupted LMCache CLEAR acknowledgement")
+        control = Path((self.root / "armed").read_text(encoding="utf-8"))
+        info = control.lstat()
+        if (
+            not stat.S_ISSOCK(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != stat.S_IRUSR | stat.S_IWUSR
+        ):
+            raise RuntimeError("Expected private LMCache socket before HELLO")
+        foreign = control.with_name("foreign.sock")
+        if foreign.is_socket():
+            foreign.replace(control)
+        (self.root / "hello.bin").write_bytes(frame.f_locals["payload"])
+        os.kill(os.getpid(), signal.SIGKILL)
+
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
         if self.finished:
+            return
+        if self.mode in {"lost", "hello"}:
+            self._interrupt_reply(frame, event)
             return
         name = self._operation(frame, event, arg)
         if name is None or not (self.root / "armed").exists():
@@ -336,6 +472,8 @@ class _SpillBarrier:
 def run_observed_daemon() -> None:
     script = Path(sys.argv[0])
     (script.parent / "pid").write_text(str(os.getpid()), encoding="ascii")
+    if (script.parent / "deny").exists():
+        sys.exit("Interrupted LMCache startup")
     threading.setprofile(_SpillBarrier(script))
     sys.argv = sys.argv[sys.argv.index("-m") + 1 :]
     runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)

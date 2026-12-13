@@ -11,6 +11,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +25,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
@@ -44,6 +46,7 @@ constexpr const char* kDiskFile = "sglang_lmcache_disk.py";
 constexpr int kDirectoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 constexpr uint32_t kStopTimeoutMs = 5000;
 constexpr uint32_t kPollIntervalMs = 25;
+constexpr int kControlFd = 3;
 
 using PrctlFn = int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 using CloseRangeFn = int (*)(unsigned int, unsigned int, unsigned int);
@@ -157,7 +160,7 @@ void unlink_socket(const std::string& path, dev_t device, ino_t inode) noexcept 
         (void)::unlink(path.c_str());
 }
 
-void remove_controls(const std::string& dir, int lock_fd, bool had_socket) noexcept {
+void remove_controls(const std::string& dir, int lock_fd) noexcept {
     if (lock_fd < 0) {
         (void)::rmdir(dir.c_str());
         return;
@@ -170,9 +173,6 @@ void remove_controls(const std::string& dir, int lock_fd, bool had_socket) noexc
         ::fstatat(fd.value, "pid.lock", &file, AT_SYMLINK_NOFOLLOW) != 0 ||
         file.st_dev != lock.st_dev || file.st_ino != lock.st_ino)
         return;
-    if (!had_socket && ::fstatat(fd.value, "ctrl.sock", &file, AT_SYMLINK_NOFOLLOW) == 0 &&
-        S_ISSOCK(file.st_mode) && file.st_uid == ::geteuid())
-        (void)::unlinkat(fd.value, "ctrl.sock", 0);
     (void)::unlinkat(fd.value, "lmcache.log", 0);
     (void)::unlinkat(fd.value, "pid.lock", 0);
     (void)::rmdir(dir.c_str());
@@ -209,7 +209,7 @@ void sweep_session(const fs::path& path, const std::string& name,
             original_path == socket_override)
             unlink_socket(socket_override, sock_dev, sock_ino);
     }
-    remove_controls(path.string(), lock.value, sock_ino != 0);
+    remove_controls(path.string(), lock.value);
 }
 
 void sweep_dead_sessions(const std::string& socket_override) {
@@ -403,6 +403,8 @@ std::string resolve_tools_dir() {
 std::string build_server_module_json(const DaemonSupervisor& supervisor, uint32_t page_bytes) {
     std::string out = R"({"module_path":"sglang_lmcache_v059","config":{"socket_path":)";
     json::append_quoted(out, supervisor.socket_path());
+    out += R"(,"socket_fd":)";
+    out += std::to_string(kControlFd);
     out += R"(,"disk_dir":)";
     json::append_quoted(out, supervisor.disk_dir());
     out += R"(,"disk_capacity_bytes":)";
@@ -496,7 +498,8 @@ ControlFile create_control_file(const std::string& path) {
 }
 
 pid_t spawn_child(const std::string& python_bin, std::vector<std::string>& argv_s,
-                  std::vector<std::string>& env_s, const std::string& log_path, std::string& err) {
+                  std::vector<std::string>& env_s, const std::string& log_path, int control_fd,
+                  std::string& err) {
     std::vector<char*> argv_p;
     argv_p.reserve(argv_s.size() + 1);
     for (auto& s : argv_s)
@@ -539,7 +542,9 @@ pid_t spawn_child(const std::string& python_bin, std::vector<std::string>& argv_
         (void)::umask(0077);
         if (::dup2(log_fd, STDOUT_FILENO) < 0 || ::dup2(log_fd, STDERR_FILENO) < 0)
             ::_exit(127);
-        close_fds_from(3, close_range_fn, max_fd);
+        if (::dup2(control_fd, kControlFd) < 0 || ::fcntl(kControlFd, F_SETFD, 0) < 0)
+            ::_exit(127);
+        close_fds_from(kControlFd + 1, close_range_fn, max_fd);
         ::execve(python_bin.c_str(), argv_p.data(), env_p.data());
         ::_exit(127);
     }
@@ -569,7 +574,7 @@ void write_marker(int fd, const std::string& text) {
         throw std::runtime_error("Failed to record LMCache session ownership");
 }
 
-HelloInfo wait_for_daemon(const WaitTarget& target) {
+UnixClient wait_for_daemon(const WaitTarget& target) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(target.timeout_ms);
     std::string last_err = "Timed out waiting for LMCache daemon";
@@ -580,12 +585,8 @@ HelloInfo wait_for_daemon(const WaitTarget& target) {
         if (shm_available_bytes() < target.capacity_bytes)
             throw std::runtime_error("LMCache lost /dev/shm capacity during startup");
         UnixClient probe;
-        if (probe.connect(target.socket_path.get(), 500, last_err)) {
-            HelloInfo hello;
-            if (probe.hello(hello, last_err))
-                return hello;
-            break;
-        }
+        if (probe.connect(target.socket_path.get(), 500, last_err))
+            return probe;
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
     }
     throw std::runtime_error(last_err + " | log: " + read_log_tail(target.log_path.get()));
@@ -664,6 +665,87 @@ struct DaemonSupervisor::DiskSession {
     }
 };
 
+struct DaemonSupervisor::ControlSocket {
+    ScopedFd parent{-1};
+    ScopedFd staging{-1};
+    ScopedFd identity{-1};
+    std::string folder;
+    std::string name;
+    std::string path;
+    struct stat info{};
+    bool installed = false;
+
+    ControlSocket() = default;
+    ControlSocket(const ControlSocket&) = delete;
+    ControlSocket& operator=(const ControlSocket&) = delete;
+    ControlSocket(ControlSocket&&) = delete;
+    ControlSocket& operator=(ControlSocket&&) = delete;
+
+    ~ControlSocket() {
+        if (installed && same_entry(parent.value, name.c_str(), identity.value))
+            (void)::unlinkat(parent.value, name.c_str(), 0);
+        if (staging.value >= 0) {
+            unlink_socket(path, info.st_dev, info.st_ino);
+            if (same_entry(parent.value, folder.c_str(), staging.value))
+                (void)::unlinkat(parent.value, folder.c_str(), AT_REMOVEDIR);
+        }
+    }
+
+    void bind_private(const fs::path& destination, int fd) {
+        auto dir = destination.parent_path();
+        if (dir.empty())
+            dir = ".";
+        name = destination.filename().string();
+        parent.value = std::invoke(::open, dir.c_str(), O_DIRECTORY | O_CLOEXEC | O_PATH);
+        folder = "." + session_name();
+        if (parent.value < 0 || ::mkdirat(parent.value, folder.c_str(), 0700) != 0)
+            throw std::runtime_error("Cannot stage LMCache control socket");
+        staging.value = std::invoke(::openat, parent.value, folder.c_str(), kDirectoryFlags);
+        if (staging.value < 0) {
+            (void)::unlinkat(parent.value, folder.c_str(), AT_REMOVEDIR);
+            throw std::runtime_error("Cannot open LMCache control socket directory");
+        }
+        struct stat dir_info{};
+        if (::fstat(staging.value, &dir_info) != 0 || dir_info.st_uid != ::geteuid() ||
+            (dir_info.st_mode & 0777) != 0700)
+            throw std::runtime_error("LMCache control socket directory is not private");
+        path = "/proc/self/fd/" + std::to_string(staging.value) + "/ctrl.sock";
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+            throw std::runtime_error("Cannot bind LMCache control socket");
+        if (::lstat(path.c_str(), &info) != 0 || !S_ISSOCK(info.st_mode) ||
+            info.st_uid != ::geteuid())
+            throw std::runtime_error("Cannot identify LMCache control socket");
+        identity.value = std::invoke(::open, path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        struct stat held{};
+        if (identity.value < 0 || ::fstat(identity.value, &held) != 0 ||
+            held.st_dev != info.st_dev || held.st_ino != info.st_ino ||
+            ::chmod(("/proc/self/fd/" + std::to_string(identity.value)).c_str(), 0600) != 0)
+            throw std::runtime_error("Cannot secure LMCache control socket");
+    }
+
+    void publish() {
+        if (!same_entry(staging.value, "ctrl.sock", identity.value) ||
+            ::renameat2(staging.value, "ctrl.sock", parent.value, name.c_str(), RENAME_NOREPLACE) !=
+                0)
+            throw std::runtime_error("Cannot publish LMCache control socket");
+        installed = true;
+        if (!same_entry(parent.value, folder.c_str(), staging.value) ||
+            ::unlinkat(parent.value, folder.c_str(), AT_REMOVEDIR) != 0)
+            throw std::runtime_error("Cannot retire LMCache control socket directory");
+        (void)::close(std::exchange(staging.value, -1));
+    }
+
+    bool published(const std::string& destination) const noexcept {
+        struct stat actual{};
+        return ::lstat(destination.c_str(), &actual) == 0 && actual.st_dev == info.st_dev &&
+               actual.st_ino == info.st_ino && actual.st_uid == ::geteuid() &&
+               (actual.st_mode & 0777) == 0600;
+    }
+};
+
 DaemonSupervisor::DaemonSupervisor() = default;
 
 DaemonSupervisor::~DaemonSupervisor() {
@@ -672,10 +754,26 @@ DaemonSupervisor::~DaemonSupervisor() {
 
 bool DaemonSupervisor::start(const LmcacheConfig& cfg, std::string& err) {
     stop();
+    if (pid_ > 0) {
+        err = "Cannot reap the previous LMCache daemon";
+        return false;
+    }
     if (cfg.disabled)
         return true;
     try {
-        launch(cfg);
+        std::exception_ptr failure;
+        owner_ = std::jthread([this, &cfg, &failure] {
+            try {
+                launch(cfg);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            started_.release();
+            retired_.acquire();
+        });
+        started_.acquire();
+        if (failure)
+            std::rethrow_exception(failure);
         return true;
     } catch (const std::exception& e) {
         stop();
@@ -712,36 +810,36 @@ void DaemonSupervisor::launch(const LmcacheConfig& cfg) {
     disk_ = std::make_unique<DiskSession>();
     disk_dir_ = disk_->create(cfg);
     disk_budget_ = startup_disk_budget(cfg, disk_->files.data.value);
+    socket_ = std::make_unique<ControlSocket>();
+    ScopedFd listener(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    socket_->bind_private(socket_path_, listener.value);
     const auto log_path = session_dir_ + "/lmcache.log";
     const auto mod_json = build_server_module_json(*this, cfg.page_bytes);
     auto env = build_child_env(tools_dir, random_hex(16));
     budget_ = startup_dram_budget(cfg);
     auto argv = build_child_argv(cfg, shm_name_, budget_.capacity_bytes, mod_json);
     std::string err;
-    pid_ = spawn_child(cfg.python_bin, argv, env, log_path, err);
+    pid_ = spawn_child(cfg.python_bin, argv, env, log_path, listener.value, err);
+    (void)::close(std::exchange(listener.value, -1));
     if (pid_ < 0)
         throw std::runtime_error(err);
-    const auto hello = wait_for_daemon(
-        {pid_, socket_path_, log_path, cfg.startup_timeout_ms, budget_.capacity_bytes});
-    struct stat socket_info{};
-    if (::lstat(socket_path_.c_str(), &socket_info) != 0 || !S_ISSOCK(socket_info.st_mode) ||
-        socket_info.st_uid != ::geteuid() || (socket_info.st_mode & 0777) != 0600)
-        throw std::runtime_error("LMCache control socket is not private");
-    socket_inode_ = socket_info.st_ino;
-    socket_device_ = socket_info.st_dev;
+    auto probe = wait_for_daemon(
+        {pid_, socket_->path, log_path, cfg.startup_timeout_ms, budget_.capacity_bytes});
     map_shm();
-    if (hello.shm_name != shm_name_ || hello.pool_size != budget_.capacity_bytes ||
-        hello.align_bytes != kLmcacheAlignment ||
-        hello.disk_capacity_bytes != disk_budget_.capacity_bytes)
-        throw std::runtime_error("LMCache HELLO differs from the requested DRAM or disk pool");
     if (!daemon_owns_disk_dir(pid_, disk_dir_, disk_->files.data.value))
         throw std::runtime_error("LMCache daemon does not hold the private disk directory");
     write_marker(::fileno(lock_fp_),
                  std::to_string(shm_device_) + " " + std::to_string(shm_inode_) + " " +
-                     std::to_string(socket_device_) + " " + std::to_string(socket_inode_) + "\n" +
-                     cfg.socket_path + "\n");
-    if (!alive())
-        throw std::runtime_error("LMCache daemon exited before activation");
+                     std::to_string(socket_->info.st_dev) + " " +
+                     std::to_string(socket_->info.st_ino) + "\n" + cfg.socket_path + "\n");
+    socket_->publish();
+    HelloInfo hello;
+    if (!probe.hello(hello, err))
+        throw std::runtime_error(err);
+    if (!matches(hello))
+        throw std::runtime_error("LMCache HELLO differs from the requested DRAM or disk pool");
+    if (!alive() || !socket_->published(socket_path_))
+        throw std::runtime_error("LMCache daemon or control socket lost before activation");
 }
 
 void DaemonSupervisor::map_shm() {
@@ -781,23 +879,23 @@ void DaemonSupervisor::terminate_child() noexcept {
             (void)::kill(pid_, SIGKILL);
     }
     while (::waitpid(pid_, nullptr, 0) < 0) {
-        if (errno != EINTR)
+        if (errno == EINTR)
+            continue;
+        if (errno == ECHILD && ::kill(pid_, 0) < 0 && errno == ESRCH)
             break;
+        return;
     }
     pid_ = -1;
 }
 
 void DaemonSupervisor::cleanup_files() noexcept {
     unlink_pool(posix_name_, shm_device_, shm_inode_);
-    unlink_socket(socket_path_, socket_device_, socket_inode_);
+    socket_.reset();
     if (!session_dir_.empty())
-        remove_controls(session_dir_, lock_fp_ == nullptr ? -1 : ::fileno(lock_fp_),
-                        socket_inode_ != 0);
+        remove_controls(session_dir_, lock_fp_ == nullptr ? -1 : ::fileno(lock_fp_));
     if (lock_fp_ != nullptr)
         (void)std::fclose(lock_fp_);
     lock_fp_ = nullptr;
-    socket_device_ = 0;
-    socket_inode_ = 0;
     shm_device_ = 0;
     shm_inode_ = 0;
     shm_name_.clear();
@@ -812,8 +910,14 @@ void DaemonSupervisor::cleanup_files() noexcept {
 
 void DaemonSupervisor::stop() noexcept {
     terminate_child();
-    cleanup_files();
-    unmap_shm();
+    if (owner_.joinable()) {
+        retired_.release();
+        owner_.join();
+    }
+    if (pid_ <= 0) {
+        cleanup_files();
+        unmap_shm();
+    }
 }
 
 bool DaemonSupervisor::alive() const noexcept {
@@ -832,22 +936,6 @@ const std::string& DaemonSupervisor::socket_path() const noexcept {
     return socket_path_;
 }
 
-const std::string& DaemonSupervisor::session_dir() const noexcept {
-    return session_dir_;
-}
-
-const std::string& DaemonSupervisor::shm_name() const noexcept {
-    return shm_name_;
-}
-
-pid_t DaemonSupervisor::child_pid() const noexcept {
-    return pid_;
-}
-
-uint64_t DaemonSupervisor::dram_capacity_bytes() const noexcept {
-    return shm_size_;
-}
-
 uint64_t DaemonSupervisor::disk_capacity_bytes() const noexcept {
     return disk_budget_.capacity_bytes;
 }
@@ -856,15 +944,36 @@ const std::string& DaemonSupervisor::disk_dir() const noexcept {
     return disk_dir_;
 }
 
-uint64_t DaemonSupervisor::startup_disk_available_bytes() const noexcept {
-    return disk_budget_.available_bytes;
+bool DaemonSupervisor::matches(const HelloInfo& hello) const noexcept {
+    return hello.shm_name == shm_name_ && hello.pool_size == budget_.capacity_bytes &&
+           hello.align_bytes == kLmcacheAlignment &&
+           hello.disk_capacity_bytes == disk_budget_.capacity_bytes;
 }
 
-uint64_t DaemonSupervisor::startup_mem_available_bytes() const noexcept {
-    return budget_.mem_available_bytes;
+DaemonStatus DaemonSupervisor::status() const noexcept {
+    return {pid_, session_dir_, disk_dir_, shm_name_, budget_, disk_budget_};
 }
 
-uint64_t DaemonSupervisor::startup_shm_available_bytes() const noexcept {
-    return budget_.shm_available_bytes;
+void DaemonStatus::append_json(std::string& out) const {
+    out += ",\"daemon_pid\":";
+    out += std::to_string(pid);
+    out += ",\"session_dir\":";
+    json::append_quoted(out, session_dir);
+    out += ",\"disk_dir\":";
+    json::append_quoted(out, disk_dir);
+    out += ",\"shm_name\":";
+    json::append_quoted(out, shm_name);
+    out += ",\"startup_mem_available_bytes\":";
+    out += std::to_string(dram.mem_available_bytes);
+    out += ",\"startup_shm_available_bytes\":";
+    out += std::to_string(dram.shm_available_bytes);
+    out += ",\"startup_disk_available_bytes\":";
+    out += std::to_string(disk.available_bytes);
+    out += ",\"dram_capacity_bytes\":";
+    out += std::to_string(dram.capacity_bytes);
+    out += ",\"disk_capacity_bytes\":";
+    out += std::to_string(disk.capacity_bytes);
+    out += ",\"staging_capacity_bytes\":";
+    out += std::to_string(dram.capacity_bytes);
 }
 }

@@ -444,12 +444,6 @@ ClearResult UnixClient::clear(ClearRequest req, std::string& err) {
     for (;;) {
         if (!io.receive(kOpClear, status, resp))
             return close(), ClearResult::uncertain;
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= io.deadline) {
-            err = "LMCache clear timed out";
-            timed_out_ = true;
-            return close(), ClearResult::uncertain;
-        }
         bool progress = false;
         if (status == kClearDiskProgress && dram.total == 0)
             progress = disk.advance(resp, req.disk_slots);
@@ -457,6 +451,12 @@ ClearResult UnixClient::clear(ClearRequest req, std::string& err) {
             progress = dram.advance(resp, req.dram_slots);
         if (!progress)
             break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= io.deadline) {
+            err = "LMCache clear timed out";
+            timed_out_ = true;
+            return close(), ClearResult::uncertain;
+        }
         io.deadline = std::min(limit, now + idle);
     }
     size_t off = 0;

@@ -1,5 +1,4 @@
 #include "sglang/kvcache_lmcache/service.h"
-#include "sglang/json.h"
 #include "sglang/kvcache_lmcache/protocol.h"
 #include "sglang/kvcache_lmcache/supervisor.h"
 #include <algorithm>
@@ -238,7 +237,7 @@ struct Telemetry {
     std::atomic_uint64_t pages_loaded{0};
     std::atomic_uint64_t hint_hits{0};
     std::atomic_uint64_t hint_misses{0};
-    std::atomic_uint64_t clears{0};
+    uint64_t clears = 0;
     std::atomic_uint64_t store_total_ns{0};
     std::atomic_uint64_t load_total_ns{0};
 };
@@ -251,8 +250,10 @@ struct LmcacheService::Impl {
     const LmcacheConfig cfg;
     const size_t slot_bytes = lmcache_slot_bytes(cfg.page_bytes);
     DaemonSupervisor supervisor;
+    DaemonStatus session;
     HintDirectory directory;
     std::mutex lifecycle_mu;
+    bool activated = false;
     mutable std::mutex q_mu;
     std::condition_variable q_cv;
     std::condition_variable drain_cv;
@@ -263,7 +264,7 @@ struct LmcacheService::Impl {
     bool stopping = true;
     bool clearing = false;
     std::atomic_bool healthy{false};
-    std::atomic_uint64_t salt_gen{0};
+    uint64_t salt_gen = 0;
     std::vector<std::jthread> workers;
     std::vector<Connection> load_clients;
     Telemetry stats;
@@ -583,6 +584,40 @@ struct LmcacheService::Impl {
         }
     }
 
+    bool start_workers(std::string& err) {
+        std::unique_lock lk(q_mu);
+        const bool fresh = clearing || !daemon_healthy();
+        if (fresh) {
+            healthy.store(false, std::memory_order_release);
+            session = {};
+            lk.unlock();
+            directory.clear();
+            if (!supervisor.start(cfg, err))
+                return false;
+            lk.lock();
+        }
+        try {
+            workers.reserve(cfg.io_threads);
+            load_clients.reserve(cfg.io_threads);
+            for (uint32_t i = 0; i < cfg.io_threads; ++i)
+                workers.emplace_back([this] { worker_loop(); });
+        } catch (...) {
+            healthy.store(false, std::memory_order_release);
+            session = {};
+            lk.unlock();
+            workers.clear();
+            supervisor.stop();
+            directory.clear();
+            throw;
+        }
+        session = supervisor.status();
+        if (fresh)
+            salt_gen = 0;
+        healthy.store(!clearing, std::memory_order_release);
+        stopping = false;
+        return true;
+    }
+
     void stop_workers() noexcept {
         {
             const std::scoped_lock lk(q_mu);
@@ -608,41 +643,21 @@ bool LmcacheService::activate(std::string& err) {
     if (state.cfg.disabled)
         return true;
     const std::scoped_lock control(state.lifecycle_mu);
-    std::unique_lock lk(state.q_mu);
-    if (!state.stopping) {
-        if (state.ready_locked())
+    if (state.activated) {
+        if (ready())
             return true;
         err = "LMCache daemon is unavailable";
         return false;
     }
-    try {
-        if (!state.daemon_healthy()) {
-            state.directory.clear();
-            state.salt_gen.store(0, std::memory_order_release);
-            if (!state.supervisor.start(state.cfg, err)) {
-                state.supervisor.stop();
-                return false;
-            }
-        }
-        state.workers.reserve(state.cfg.io_threads);
-        state.load_clients.reserve(state.cfg.io_threads);
-        for (uint32_t i = 0; i < state.cfg.io_threads; ++i)
-            state.workers.emplace_back([this] { impl_->worker_loop(); });
-    } catch (...) {
-        state.healthy.store(false, std::memory_order_release);
-        state.supervisor.stop();
-        state.directory.clear();
-        lk.unlock();
-        state.workers.clear();
-        throw;
-    }
-    state.healthy.store(true, std::memory_order_release);
-    state.stopping = false;
+    if (!state.start_workers(err))
+        return false;
+    state.activated = true;
     return true;
 }
 
 void LmcacheService::quiesce() noexcept {
     const std::scoped_lock control(impl_->lifecycle_mu);
+    impl_->activated = false;
     impl_->stop_workers();
 }
 
@@ -656,8 +671,8 @@ void LmcacheService::info(SglangKvCacheInfoV1* out) const noexcept {
     out->min_load_pages = impl_->cfg.min_load_pages;
     out->io_threads = impl_->cfg.io_threads;
     out->reserved = 0;
-    out->disk_capacity_bytes = impl_->supervisor.disk_capacity_bytes();
-    out->staging_capacity_bytes = impl_->supervisor.dram_capacity_bytes();
+    out->disk_capacity_bytes = impl_->session.disk.capacity_bytes;
+    out->staging_capacity_bytes = impl_->session.dram.capacity_bytes;
 }
 
 bool LmcacheService::ready() const noexcept {
@@ -667,7 +682,8 @@ bool LmcacheService::ready() const noexcept {
 
 uint32_t LmcacheService::lookup_prefix_hint(const SglangKvKeyV1* keys,
                                             uint32_t key_count) const noexcept {
-    if (keys == nullptr || key_count == 0 || !ready())
+    const std::scoped_lock lk(impl_->q_mu);
+    if (keys == nullptr || key_count == 0 || !impl_->ready_locked())
         return 0;
     const auto matched = impl_->directory.prefix(keys, key_count);
     if (matched > 0)
@@ -727,6 +743,7 @@ int32_t LmcacheService::load_sync(const SglangKvLoadReqV1* req, uint32_t* loaded
         if (loaded_pages_out != nullptr)
             *loaded_pages_out = loaded;
         state.stats.loads_err.fetch_add(1, std::memory_order_relaxed);
+        conn.client.close();
         const std::scoped_lock lk(state.q_mu);
         state.finish_locked();
         throw;
@@ -736,6 +753,8 @@ int32_t LmcacheService::load_sync(const SglangKvLoadReqV1* req, uint32_t* loaded
     const std::scoped_lock lk(state.q_mu);
     if (conn.client.connected() && state.load_clients.size() < state.cfg.io_threads)
         state.load_clients.push_back(std::move(conn));
+    else
+        conn.client.close();
     state.finish_locked();
     return rc;
 }
@@ -779,10 +798,10 @@ int32_t LmcacheService::clear(std::string& err) {
     const std::unique_lock control(impl_->lifecycle_mu, std::try_to_lock);
     if (!control.owns_lock())
         return err = "LMCache lifecycle transition in progress", SGLANG_KVCACHE_BUSY;
+    if (!impl_->activated)
+        return err = "LMCache is not active", SGLANG_KVCACHE_ERROR;
     {
         const std::scoped_lock lk(impl_->q_mu);
-        if (const auto rc = impl_->admit(err); rc != SGLANG_KVCACHE_OK)
-            return rc;
         impl_->clearing = true;
     }
     struct ClearGuard {
@@ -801,83 +820,90 @@ int32_t LmcacheService::clear(std::string& err) {
     const ClearGuard guard{*impl_};
     if (const auto rc = drain(impl_->cfg.rpc_timeout_ms, err); rc != SGLANG_KVCACHE_OK)
         return rc;
-    if (!impl_->daemon_healthy())
-        return err = "LMCache daemon is unavailable", SGLANG_KVCACHE_ERROR;
-    Connection conn;
-    if (!impl_->connect(conn, impl_->cfg.rpc_timeout_ms, err))
-        return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+    if (!impl_->daemon_healthy()) {
+        impl_->stop_workers();
+        if (!impl_->start_workers(err))
+            return SGLANG_KVCACHE_ERROR;
+    }
+    impl_->healthy.store(false, std::memory_order_release);
+    UnixClient client;
+    HelloInfo hello;
+    if (!client.connect(impl_->supervisor.socket_path(), impl_->cfg.rpc_timeout_ms, err) ||
+        !client.hello(hello, err)) {
+        impl_->directory.clear();
+        return client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+    }
+    if (!impl_->supervisor.matches(hello)) {
+        impl_->directory.clear();
+        return err = "LMCache session changed before clear", SGLANG_KVCACHE_ERROR;
+    }
     const ClearRequest request{
-        impl_->salt_gen.load(std::memory_order_acquire),
+        impl_->salt_gen,
         impl_->supervisor.disk_capacity_bytes() / impl_->slot_bytes,
         impl_->supervisor.shm_size() / impl_->slot_bytes,
         impl_->cfg.rpc_timeout_ms,
     };
-    impl_->healthy.store(false, std::memory_order_release);
-    const auto result = conn.client.clear(request, err);
+    const auto result = client.clear(request, err);
     if (result == ClearResult::retry)
         impl_->directory.unpublish_all();
     else
         impl_->directory.clear();
     if (result == ClearResult::uncertain)
-        return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+        return client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
     if (!impl_->supervisor.alive())
         return err = "LMCache daemon exited during clear", SGLANG_KVCACHE_ERROR;
+    const std::scoped_lock lk(impl_->q_mu);
     impl_->healthy.store(true, std::memory_order_release);
     if (result == ClearResult::retry)
         return SGLANG_KVCACHE_ERROR;
-    impl_->salt_gen.store(request.generation + 1, std::memory_order_release);
-    impl_->stats.clears.fetch_add(1, std::memory_order_relaxed);
+    ++impl_->salt_gen;
+    ++impl_->stats.clears;
     return SGLANG_KVCACHE_OK;
 }
 
 std::string LmcacheService::query_json(const char* topic) const {
     (void)topic;
-    std::string socket_path;
     std::string out;
     out.reserve(2048);
     {
-        const std::scoped_lock lk(impl_->q_mu);
-        const auto& daemon = impl_->supervisor;
+        std::unique_lock lk(impl_->q_mu);
         const bool available = impl_->ready_locked();
-        if (available)
-            socket_path = daemon.socket_path();
         out += R"({"storage":"dram_disk","enabled":)";
         out += impl_->cfg.disabled ? "false" : "true";
         out += ",\"ready\":";
         out += available ? "true" : "false";
-        out += ",\"daemon_pid\":";
-        out += std::to_string(daemon.child_pid());
-        out += ",\"session_dir\":";
-        json::append_quoted(out, daemon.session_dir());
-        out += ",\"disk_dir\":";
-        json::append_quoted(out, daemon.disk_dir());
-        out += ",\"shm_name\":";
-        json::append_quoted(out, daemon.shm_name());
-        out += ",\"startup_mem_available_bytes\":";
-        out += std::to_string(daemon.startup_mem_available_bytes());
-        out += ",\"startup_shm_available_bytes\":";
-        out += std::to_string(daemon.startup_shm_available_bytes());
-        out += ",\"startup_disk_available_bytes\":";
-        out += std::to_string(daemon.startup_disk_available_bytes());
-        out += ",\"dram_capacity_bytes\":";
-        out += std::to_string(daemon.dram_capacity_bytes());
-        out += ",\"disk_capacity_bytes\":";
-        out += std::to_string(daemon.disk_capacity_bytes());
-        out += ",\"staging_capacity_bytes\":";
-        out += std::to_string(daemon.dram_capacity_bytes());
+        impl_->session.append_json(out);
         out += ",\"queue_depth\":";
         out += std::to_string(impl_->queued());
         out += ",\"active_tasks\":";
         out += std::to_string(impl_->active_tasks);
+        out += ",\"salt_gen\":";
+        out += std::to_string(impl_->salt_gen);
+        out += ",\"directory_entries\":";
+        out += std::to_string(available ? impl_->directory.size() : 0);
+        out += ",\"clears\":";
+        out += std::to_string(impl_->stats.clears);
+        out += ",\"daemon\":";
+        if (available) {
+            ++impl_->active_tasks;
+            lk.unlock();
+            try {
+                append_daemon(out, impl_->supervisor.socket_path());
+            } catch (...) {
+                lk.lock();
+                impl_->finish_locked();
+                throw;
+            }
+            lk.lock();
+            impl_->finish_locked();
+        } else {
+            out += "null";
+        }
     }
     out += ",\"min_load_pages\":";
     out += std::to_string(impl_->cfg.min_load_pages);
     out += ",\"io_threads\":";
     out += std::to_string(impl_->cfg.io_threads);
-    out += ",\"salt_gen\":";
-    out += std::to_string(impl_->salt_gen.load(std::memory_order_acquire));
-    out += ",\"directory_entries\":";
-    out += std::to_string(impl_->directory.size());
     const auto& s = impl_->stats;
     out += ",\"stores_ok\":";
     out += std::to_string(s.stores_ok.load(std::memory_order_relaxed));
@@ -913,14 +939,10 @@ std::string LmcacheService::query_json(const char* topic) const {
     out += std::to_string(s.hint_hits.load(std::memory_order_relaxed));
     out += ",\"hint_misses\":";
     out += std::to_string(s.hint_misses.load(std::memory_order_relaxed));
-    out += ",\"clears\":";
-    out += std::to_string(s.clears.load(std::memory_order_relaxed));
     out += ",\"store_total_ns\":";
     out += std::to_string(s.store_total_ns.load(std::memory_order_relaxed));
     out += ",\"load_total_ns\":";
     out += std::to_string(s.load_total_ns.load(std::memory_order_relaxed));
-    out += ",\"daemon\":";
-    append_daemon(out, socket_path);
     out += '}';
     return out;
 }

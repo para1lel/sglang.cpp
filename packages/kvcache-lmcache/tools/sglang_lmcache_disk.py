@@ -64,10 +64,14 @@ class _DiskLane:
         workers: int,
         resources: contextlib.ExitStack,
         on_fatal: Callable[[], None],
+        *,
+        read_workers: int = 0,
     ) -> None:
         self.lock = threading.Lock()
         self._on_fatal = on_fatal
-        self.client = LMCacheFSClient(str(path), num_workers=workers, use_odirect=_USE_ODIRECT)
+        self.client = LMCacheFSClient(
+            str(path), num_workers=workers, use_odirect=_USE_ODIRECT, num_read_workers=read_workers
+        )
         resources.callback(self.client.close)
         self._poller = select.poll()
         self._poller.register(self.client.event_fd(), select.POLLIN)
@@ -135,7 +139,7 @@ class DiskTier:
             fd = _open_directory(disk_dir, setup)
             self._path = Path(f"/proc/self/fd/{fd}")
             self._writer = _DiskLane(self._path, 4, setup, self._fail)
-            self._reader = _DiskLane(self._path, 1, setup, self._fail)
+            self._reader = _DiskLane(self._path, 1, setup, self._fail, read_workers=4)
             self._resources = setup.pop_all()
 
     def present(self, key: ObjectKey) -> bool | None:

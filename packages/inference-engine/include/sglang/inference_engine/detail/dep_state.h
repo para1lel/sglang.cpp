@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 namespace sglang::engine::detail {
@@ -128,7 +129,10 @@ struct PrefillCapArgs {
     PrefillPressure pressure;
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
+void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt);
 void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode);
+void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& opt,
+                       int& decode_debt, int& pre_hold);
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;
 std::pair<int, int> dep_planned_prefill_stats(const DepWave& w) noexcept;
 int dep_next_decode_debt(DebtInput d) noexcept;

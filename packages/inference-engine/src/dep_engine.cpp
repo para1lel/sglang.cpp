@@ -394,36 +394,6 @@ struct DepEngine final : EngineService {
             finish_admit(rk, j, slot, end);
         }
     }
-    struct PlanMode {
-        bool any_decode;
-        int prefill_cap;
-    };
-    void plan(int r, DepWave& w, PlanMode mode) {
-        auto& rk = ranks[r];
-        const int n = opt.dep.max_lanes;
-        const int b = opt.dep.max_target_rows;
-        for (const auto& j : rk.lanes)
-            if (j)
-                j->blocked = false;
-        for (int i = 0; i < n && w.rows[r] < b; ++i)
-            if (const auto& j = rk.lanes[(rk.next + i) % n];
-                j && j->has_room() && j->pos >= j->pend)
-                rk.cache.reserve(j->lease, detail::dep_pages_for(j->pos + 1))
-                    ? w.add(r, *j, SGLANG_MODEL_DEP_PHASE_DECODE, j->pos + 1)
-                    : (void)(j->blocked = true);
-        for (Sz i = 0; i < w.plans[r].lane_count; ++i) {
-            auto& ln = w.lanes[r][i];
-            auto& j = *rk.lanes[ln.lane];
-            const int d = opt.dep.mtp_steps;
-            const int end = ln.end + d;
-            if (d != 0 && j.in.options.max_new_tokens - j.emitted >= 2 && end <= kDepCtx &&
-                w.rows[r] + d <= b && rk.cache.reserve(j.lease, detail::dep_pages_for(end)))
-                ln.end = end, ln.pages = j.lease.pages.data(), ln.page_count = j.lease.pages.size(),
-                w.rows[r] += d;
-        }
-        if (mode.prefill_cap > 0)
-            detail::dep_plan_prefill(rk, r, w, mode.prefill_cap, mode.any_decode);
-    }
     void publish_commit(DepRank& rk, DepJob& j, const DepStep& res,
                         std::vector<cache::DepPublishedPage>* wave_new,
                         std::vector<Sz>* wave_ends) const {
@@ -564,8 +534,8 @@ struct DepEngine final : EngineService {
                 }
         notify_idle();
     }
-    void plan_rank(DepModel& m, int r, DepWave& w, PlanMode mode) {
-        plan(r, w, mode);
+    void plan_rank(DepModel& m, int r, DepWave& w) {
+        detail::dep_plan_decode(ranks[r], r, w, opt.dep);
         while (w.plans[r].lane_count == 0) {
             DepJob* const y = detail::dep_find_blocked_victim(ranks[r]);
             if (y == nullptr)
@@ -577,16 +547,8 @@ struct DepEngine final : EngineService {
             victim->set_err(std::make_exception_ptr(
                                 CapacityError("DEP rank cannot grow its active page leases", true)),
                             false);
-            plan(r, w, mode);
+            detail::dep_plan_decode(ranks[r], r, w, opt.dep);
         }
-        ranks[r].next = (ranks[r].next + 1) % opt.dep.max_lanes;
-    }
-    int ready_decode_lanes() const noexcept {
-        int n = 0;
-        for (const auto& rk : ranks)
-            for (const auto& j : rk.lanes)
-                n += static_cast<int>(j && j->has_room() && j->pos >= j->pend);
-        return n;
     }
     bool run_iteration(ULock& lk, DepModel& m, int& decode_debt, int& pre_hold) {
         drain_lmcache();
@@ -596,33 +558,21 @@ struct DepEngine final : EngineService {
         for (int r = 0; r < dp_ranks; ++r)
             admit(m, r);
         DepWave w(dp_ranks);
-        const int dec_lanes = ready_decode_lanes();
-        const bool any_decode = dec_lanes > 0;
-        detail::PrefillPressure pressure;
-        if (dp_ranks > 1 && any_decode)
-            for (const auto& rk : ranks)
-                pressure.add(rk);
-        const bool skip_prefill =
-            detail::dep_decide_skip_prefill(dp_ranks, dec_lanes, pressure, decode_debt, pre_hold);
-        const int cap =
-            detail::dep_prefill_cap({dp_ranks, opt.dep.max_target_rows, any_decode, pressure});
         for (int r = 0; r < dp_ranks; ++r)
-            plan_rank(m, r, w, {any_decode, skip_prefill ? 0 : cap});
-        if (w.width == 0 && skip_prefill)
-            for (int r = 0; r < dp_ranks; ++r)
-                plan_rank(m, r, w, {any_decode, cap});
-        if (dp_ranks > 1) {
-            const auto [ppr, pmx] = detail::dep_planned_prefill_stats(w);
-            pre_hold = ppr > 0 ? 0 : pre_hold;
-            decode_debt = detail::dep_next_decode_debt({decode_debt, dec_lanes, ppr, pmx});
-        }
-        const bool lm_idle = !lmcache || lmcache->is_idle();
+            plan_rank(m, r, w);
+        int next_debt = decode_debt;
+        int next_hold = pre_hold;
+        detail::dep_complete_plan(ranks, w, opt.dep, next_debt, next_hold);
         if (w.width != 0) {
             DepSteps res;
             run_wave(lk, m, w, res);
-        } else if (!lmcache_wakeup && (!lm_idle || std::ranges::none_of(ranks, [](const auto& r) {
-                       return !r.q.empty() && !r.active() && r.staging.empty();
-                   }))) {
+        }
+        decode_debt = next_debt;
+        pre_hold = next_hold;
+        if (w.width == 0 && !lmcache_wakeup &&
+            ((lmcache && !lmcache->is_idle()) || std::ranges::none_of(ranks, [](const auto& r) {
+                 return !r.q.empty() && !r.active() && r.staging.empty();
+             }))) {
             notify_idle(), cv.wait(lk);
         }
         return true;

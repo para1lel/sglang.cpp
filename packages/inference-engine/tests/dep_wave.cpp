@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -43,8 +44,7 @@ struct Span {
     int begin;
     int end;
 };
-struct Scenario {
-    detail::DepRank rank{512};
+struct Requests {
     std::uint64_t sequence = 0;
 
     std::shared_ptr<detail::DepJob> request(int length, bool health = false) {
@@ -53,27 +53,44 @@ struct Scenario {
         return std::make_shared<detail::DepJob>(++sequence, std::move(input), 5, health,
                                                 std::make_shared<detail::JobSignal>());
     }
-    detail::DepJob& admit(Prompt p) {
-        auto& slot = rank.lanes[p.lane];
+    detail::DepJob& attach(detail::DepRank& rank, Prompt p, int extra = 1) {
+        auto& slot = rank.lanes.at(p.lane);
+        expect(!slot, "Admission replaced an active job");
         slot = request(p.length);
         auto& job = *slot;
-        job.in.options.max_new_tokens = p.lane == decoder ? 128 : 1;
+        job.in.options.max_new_tokens = 1;
         job.lane = p.lane;
         job.mark_admitted(p.hit);
         constexpr sglang::engine::cache::DepPrefix cold{};
-        if (!rank.cache.acquire(cold, detail::dep_pages_for(p.length + 128), job.lease))
+        if (!rank.cache.acquire(cold, detail::dep_pages_for(p.length + extra), job.lease))
             throw std::runtime_error("Insufficient pages for test prompt");
         if (p.hit != 0) {
             rank.cache.publish(job.lease, job.in.prompt, {}, {}, p.hit, {});
             job.rbegin = p.hit - 140;
         }
-        job.pos = p.lane == decoder ? job.pend : job.rbegin;
+        job.pos = job.rbegin;
         return job;
     }
-    void retire(int lane) {
+    static void release(detail::DepRank& rank, int lane) {
         auto& slot = rank.lanes[lane];
         rank.cache.release(slot->lease);
         slot.reset();
+    }
+};
+struct Scenario : Requests {
+    explicit Scenario(int pages = 512) : rank(pages) {
+    }
+    detail::DepRank rank;
+    detail::DepJob& admit(Prompt p) {
+        auto& job = attach(rank, p, 128);
+        if (p.lane == decoder) {
+            job.in.options.max_new_tokens = 128;
+            job.pos = job.pend;
+        }
+        return job;
+    }
+    void retire(int lane) {
+        release(rank, lane);
     }
     void wave(std::initializer_list<Span> expected, detail::PrefillCapArgs mode = mixed,
               Location caller = Location::current()) {
@@ -123,6 +140,59 @@ struct Scenario {
     }
 };
 
+struct Planner : Requests {
+    explicit Planner(int pages)
+        : ranks{
+              detail::DepRank{pages},
+              detail::DepRank{pages},
+              detail::DepRank{pages},
+              detail::DepRank{pages},
+          } {
+        opt.page_capacity = pages;
+    }
+    std::array<detail::DepRank, 4> ranks;
+    sglang::engine::DepOptions opt;
+    int debt = 0;
+    int hold = 0;
+
+    detail::DepJob& decode(int r, int lane, bool boundary = false) {
+        auto& job = attach(ranks[r], {lane, boundary ? detail::kDepPageToks - 1 : 64});
+        job.in.options.max_new_tokens = 128;
+        job.pos = job.pend + static_cast<int>(boundary);
+        job.emitted = 1 + static_cast<int>(boundary);
+        return job;
+    }
+    void plan(detail::DepWave& wave) {
+        for (int r = 0; r < wave.rank_count; ++r)
+            detail::dep_plan_decode(ranks[r], r, wave, opt);
+        detail::dep_complete_plan(ranks, wave, opt, debt, hold);
+    }
+    void commit(const detail::DepWave& wave) {
+        for (int r = 0; r < wave.rank_count; ++r) {
+            auto& rank = ranks[r];
+            const auto& plan = wave.plans[r];
+            for (const auto& span : std::span(plan.lanes, plan.lane_count)) {
+                const auto& slot = rank.lanes.at(span.lane);
+                expect(slot && span.begin == slot->pos && span.end > span.begin,
+                       "Planned interval lost or repeated work");
+                auto& job = *slot;
+                if (span.phase == decode_phase) {
+                    expect(job.pos >= job.pend, "Decoded before completing prefill");
+                    job.commit_position(span.begin + 1);
+                    ++job.emitted;
+                    rank.cache.trim(job.lease, detail::dep_pages_for(job.pos + 1));
+                } else {
+                    expect(span.phase == prefill_phase && span.end <= job.pend,
+                           "Invalid prefill interval");
+                    job.commit_position(span.end);
+                    if (job.pos == job.pend)
+                        release(rank, span.lane);
+                }
+            }
+        }
+    }
+};
+
 void remaining_work_and_replay() {
     Scenario s;
     s.admit({8, 13052, 8192});
@@ -160,7 +230,7 @@ void fitting_oldest() {
 }
 void short_after_two_predecessors() {
     for (const int length : {512, 6144}) {
-        Scenario s{detail::DepRank{1024}};
+        Scenario s{1024};
         s.admit({9, 65536});
         s.admit({4, 81920});
         s.admit({2, 8192});
@@ -182,7 +252,7 @@ struct ArrivalCase {
     int both_by;
 };
 void continuous_fitting_arrivals(ArrivalCase input) {
-    Scenario s{detail::DepRank{1536}};
+    Scenario s{1536};
     constexpr std::array<int, 2> lanes{decoder - 1, decoder - 2};
     s.admit({lanes[0], input.first});
     s.admit({lanes[1], input.second});
@@ -212,6 +282,68 @@ void continuous_fitting_arrivals(ArrivalCase input) {
             return;
     }
     throw std::runtime_error("Both predecessors must finish under sustained arrivals");
+}
+struct Blocker {
+    int lane;
+    int length;
+    int finish_by;
+};
+void check_bypasses(const detail::DepRank& rank, const detail::DepWave& wave,
+                    std::initializer_list<Blocker> jobs, std::span<int> bypassed) {
+    const auto& plan = wave.plans[0];
+    std::array<bool, sglang::engine::kMaxDepLanes> completed{};
+    int rows = 0;
+    for (const auto& span : std::span(plan.lanes, plan.lane_count)) {
+        const auto& selected = rank.lanes.at(span.lane);
+        expect(selected && span.phase == prefill_phase, "Missing mixed prefill job");
+        const int chunk = std::min(4096 - rows, selected->pend - selected->pos);
+        expect(span.end - span.begin == chunk, "Split a chunk to bypass an older job");
+        rows += chunk;
+        completed[span.lane] = span.end == selected->pend;
+        for (const auto& job : jobs) {
+            const auto& older = rank.lanes[job.lane];
+            if (older && !completed[job.lane] && older->seq < selected->seq) {
+                bypassed[job.lane] += span.end - span.begin;
+                expect(2 * bypassed[job.lane] <= 65536 + older->pos,
+                       "A bypass exceeded an older job's committed service allowance");
+            }
+        }
+    }
+    expect(rows == 4096, "Ready work left unused rows in the mixed plan");
+}
+void saturated_predecessors(std::initializer_list<Blocker> jobs, int short_by) {
+    Planner p(1536);
+    auto& rank = p.ranks[0];
+    int waves = 0;
+    for (const auto& job : jobs) {
+        p.attach(rank, {job.lane, job.length});
+        waves = std::max(waves, job.finish_by);
+    }
+    for (const int r : {1, 2})
+        p.attach(p.ranks[r], {0, 327680});
+    p.decode(3, 0);
+    constexpr int tiny = sglang::engine::kMaxDepLanes - 1;
+    std::array<int, sglang::engine::kMaxDepLanes> bypassed{};
+    for (int wave = 1; wave <= waves; ++wave) {
+        if (wave == 9)
+            p.attach(rank, {tiny, 1});
+        const auto* const slot = std::find(rank.lanes.begin(), rank.lanes.end(), nullptr);
+        const int arrival = static_cast<int>(slot - rank.lanes.begin());
+        expect(arrival < 60, "Sustained arrivals exhausted the available lanes");
+        p.attach(rank, {arrival, 4096});
+        detail::DepWave w(4);
+        p.plan(w);
+        expect(w.dec == 1 && w.rows[0] == 4096, "Mixed service stalled under sustained arrivals");
+        check_bypasses(rank, w, jobs, bypassed);
+        p.commit(w);
+        if (wave <= 8)
+            expect(!rank.lanes[arrival], "Did not serve the initial fitting arrival");
+        if (wave == 8 + short_by)
+            expect(!rank.lanes[tiny], "Saturated predecessors held a one-row job too long");
+        for (const auto& job : jobs)
+            if (wave == job.finish_by)
+                expect(!rank.lanes[job.lane], "Older job starved under sustained arrivals");
+    }
 }
 void one_row_refund() {
     Scenario s;
@@ -443,6 +575,97 @@ void pacing_transitions() {
            "Single rank inherited DEP4 decode pacing");
 }
 
+struct DecodeTier {
+    int scheduled;
+    int holds;
+    int debt;
+};
+void partially_blocked(DecodeTier tier) {
+    Planner p(64);
+    p.decode(0, 0, true);
+    p.attach(p.ranks[0], {1, 16127});
+    for (int i = 0; i < tier.scheduled; ++i)
+        p.decode(1 + (i % 2), i / 2);
+    for (int step = 0; step <= tier.holds; ++step) {
+        detail::DepWave w(4);
+        p.plan(w);
+        expect(w.dec == tier.scheduled && w.rows[1] + w.rows[2] == 6 * tier.scheduled,
+               "Page starvation lost a runnable decode or counted an unreserved lane");
+        if (step < tier.holds) {
+            expect(w.pre == 0 && p.debt == 0, "Mixed wave released before its decode tier");
+        } else {
+            expect(w.rows[0] == 2048 && w.pre == 2048 && p.hold == 0,
+                   "Blocked decode inflated the hold or reduced the mixed cap");
+            expect(p.debt == tier.debt, "Decode debt included a page-blocked lane");
+        }
+        p.commit(w);
+    }
+}
+void blocked_decode_with_prefill() {
+    Planner p(128);
+    auto& rank = p.ranks[0];
+    for (int i = 0; i < 16; ++i)
+        p.decode(0, i, true);
+    p.attach(rank, {16, 16384});
+    p.attach(rank, {17, 11776});
+    p.debt = 2;
+    for (const int begin : {0, 8192}) {
+        detail::DepWave w(4);
+        p.plan(w);
+        const auto& first = w.lanes[0][0];
+        expect(w.dec == 0 && w.pre == 8192 && w.width == 1 && first.lane == 16 &&
+                   first.phase == prefill_phase && first.begin == begin &&
+                   first.end == begin + 8192,
+               "All decodes blocked but prefill lost its pure cap or oldest-first order");
+        expect(p.debt == 0 && p.hold == 0, "Pure prefill inherited mixed pacing");
+        p.commit(w);
+    }
+    detail::DepWave resumed(4);
+    p.plan(resumed);
+    expect(resumed.dec == 16 && resumed.pre == 2048 - (16 * 6) && p.debt == 1,
+           "Released pages did not restore mixed decode and residual prefill");
+    expect(resumed.lanes[0][0].lane == 2, "Blocked waves rotated decode priority twice");
+}
+void empty_wakeups() {
+    for (const auto& [debt, hold] : {std::pair{2, 0}, std::pair{0, 2}}) {
+        Planner p(37);
+        auto& rank = p.ranks[0];
+        for (int i = 0; i < 36; ++i)
+            fill_output(p.decode(0, i));
+        p.debt = debt;
+        p.hold = hold;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt == 1)
+                p.decode(0, 36, true);
+            detail::DepWave w(4);
+            p.plan(w);
+            expect(w.width == 0 && p.debt == debt && p.hold == hold,
+                   "Output backpressure consumed pacing without a submitted wave");
+        }
+        for (int i = 0; i < 36; ++i) {
+            auto& job = *rank.lanes[i];
+            job.pending.pop_front();
+            job.pending_count.store(1);
+        }
+        Planner::release(rank, 36);
+        p.attach(p.ranks[1], {0, 4096});
+        detail::DepWave resumed(4);
+        p.plan(resumed);
+        expect(resumed.dec == 36 && resumed.pre == 0 && resumed.lanes[0][0].lane == 0,
+               "Empty wakeups changed priority or released held work");
+        expect(debt > 0 ? p.debt == 1 && p.hold == 0 : p.debt == 0 && p.hold == 3,
+               "Resuming did not charge exactly one real decode wave");
+        p.commit(resumed);
+        for (int i = 0; i < 36; ++i)
+            Planner::release(rank, i);
+        Planner::release(p.ranks[1], 0);
+        detail::DepWave empty(4);
+        p.plan(empty);
+        expect(empty.width == 0 && p.debt == 0 && p.hold == 0,
+               "Departed decoders left stale pacing for the next batch");
+    }
+}
+
 void pending_stages(bool loaded) {
     Scenario s;
     auto& rank = s.rank;
@@ -537,6 +760,9 @@ int main() {
         short_after_two_predecessors();
         continuous_fitting_arrivals({65536, 81920, 32, 54});
         continuous_fitting_arrivals({81920, 65536, 38, 52});
+        saturated_predecessors({{62, 65536, 32}, {60, 81920, 54}}, 5);
+        saturated_predecessors({{62, 81920, 38}, {60, 65536, 52}}, 5);
+        saturated_predecessors({{62, 65536, 32}, {60, 73728, 51}, {61, 81920, 72}}, 14);
         one_row_refund();
         decode_and_short_prefill_residual();
         available_after_decode();
@@ -545,6 +771,19 @@ int main() {
         legacy_order();
         pressure_boundaries();
         pacing_transitions();
+        for (const auto tier : {
+                 DecodeTier{15, 0, 0},
+                 DecodeTier{16, 0, 1},
+                 DecodeTier{35, 0, 1},
+                 DecodeTier{36, 3, 3},
+                 DecodeTier{55, 3, 3},
+                 DecodeTier{56, 5, 4},
+                 DecodeTier{75, 5, 4},
+                 DecodeTier{76, 6, 6},
+             })
+            partially_blocked(tier);
+        blocked_decode_with_prefill();
+        empty_wakeups();
         pending_stages(true);
         pending_stages(false);
         pending_exclusions();

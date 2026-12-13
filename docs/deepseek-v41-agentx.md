@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash AgentX on four B200s
 
-**[Stage 5 parity failed](#formal-dep4-result).** The DEP4 gateway submission was valid. The sealed baseline remains `082c5b54`. See the [AgentX standard](performance.md#agentx-performance-standard), [Engram contract](engram-host-offload.md) and `benchmarks/agentx/deepseek_v41_report.html`.
+**[Stage 5 parity failed](#formal-dep4-result).** `bbbb555a28` was valid. The baseline remains `082c5b54`. See the [AgentX standard](performance.md#agentx-performance-standard), [Engram contract](engram-host-offload.md) and `benchmarks/agentx/deepseek_v41_report.html`.
 
 ## Frozen inputs
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | Checkpoint & tokenizer | `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash`, alias `DeepSeek-V4.1-Flash`, base `314113f8a7dadb388215396ba5fbee2c610a04d6` |
 | vLLM & router | `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`, commit `08c86d27333cce0d8ac73c587e562394bf1ae0be`, wheel `0.34.1rc1.dev457+g08c86d273`, `vllm-router==0.1.17` |
-| Reference recipe | `b200_agentx_dep` / `dep4_c66` (local run uses real K5 DSpark, not published InferenceX C66 synthetic 3.51 acceptance) |
+| Reference recipe | `b200_agentx_dep` / `dep4_c66` (local K5 DSpark, published InferenceX C66 synthetic acceptance 3.51) |
 | Replay harness | `agentx-harness==1.0.14` (`benchmarks/agentx/pixi.lock`) |
 | CUTLASS headers | Official NVIDIA CUTLASS `v4.9.0` (`0383f97e16189dd5872503395e2f9be7dcf26c3f`, `cutlass-4.9.0.tar.gz`) |
 | Native LMCache | Standalone CPU-only LMCache `v0.5.9` (`1f3b3a4732d912fb91d93828f83f2e374a234671`, `/data1/shared/dongwu.chen/environments/lmcache-0.5.9`) |
@@ -33,9 +33,9 @@ Pass independent operator checks and teacher-forced held-out top-20 logprob chec
 
 ## Native DEP4 gateway
 
-Install the default DEP4 gateway with `bash benchmarks/agentx/install-llmd.sh`. Verify offline with `bash benchmarks/agentx/install-llmd.sh --check`. Envoy `v1.40.2` uses the llm-d-router `v1.1.0` endpoint picker (EPP). The user-local build changes only two bind addresses in `16d145f3078621f2ed4a7b795259be4692c58505` to IPv4 loopback. The launcher requires Python and OpenSSL.
+Run `bash benchmarks/agentx/install-llmd.sh`. Verify with `bash benchmarks/agentx/install-llmd.sh --check`. The launcher requires Python, OpenSSL, Envoy `v1.40.2` and `llm-d-epp-1.1.0-loopback-trailers`. The llm-d endpoint picker (EPP) overlay patches loopback binding and completion trailers on `16d145f3078621f2ed4a7b795259be4692c58505`.
 
-Reserve eight consecutive ports on `127.0.0.1` starting at `G` (`--port`, default 17384, maximum 65528).
+Reserve eight consecutive IPv4 loopback ports without IPv6 conflicts (`G=--port`, default 17384, maximum 65528).
 
 | Port | Example | Owner |
 | --- | --- | --- |
@@ -44,36 +44,35 @@ Reserve eight consecutive ports on `127.0.0.1` starting at `G` (`--port`, defaul
 | `G+5` | 17389 | EPP gRPC with mutual TLS |
 | `G+6`, `G+7` | 17390, 17391 | Local plaintext EPP health and metrics, respectively |
 
-Reuse `X-Correlation-ID` across turns. Omit `data_parallel_rank` for gateway requests. EPP keeps strict affinity to an eligible session rank (7,200 s TTL). The 64-request concurrency filter fails open. Among eligible ranks, EPP maximizes the weighted sum of two scores.
+Reuse `X-Correlation-ID` across turns. Omit `data_parallel_rank`. EPP applies strict affinity (7,200 s idle TTL), then a 64-request concurrency filter that fails open. The highest weighted score wins.
 
 | Scorer | Weight | Preference |
 | --- | ---: | --- |
-| `active-request-scorer` | 1 | Fewer active requests relative to the busiest candidate |
-| `endpoint-attribute-scorer` | 0.13 | `PendingPrefillRows` with `linear_lower_is_better` over a fixed 0–8,192 rows. Zero rows score 1. Missing values and counts ≥8,192 score 0. |
+| `active-request-scorer` | 1 | `1 − active/peak` across eligible ranks, or 1 when all are idle. |
+| `endpoint-attribute-scorer` | 0.03125 | The `PendingPrefillRows` score falls linearly from 1 at zero rows to 0 at 131,072. Missing or larger values score zero. |
 
-Every 100 ms, `metrics-data-source` polls `GET /metrics/dep_prefill` directly on each native listener. Each response contains one Prometheus gauge `sglang_cpp:dep_pending_prefill_rows` per `dp_rank`, including zeros, without an aggregate. With `filterByRank=true`, `core-metrics-extractor` matches `dp_rank` to the file discovery `rankIndex` for `PendingPrefillRows`.
+Every 100 ms, EPP polls `GET /metrics/dep_prefill` on each listener. Replies include all four `sglang_cpp:dep_pending_prefill_rows` gauges. `filterByRank=true` matches `dp_rank` to `rankIndex`. Below 32 peak requests, rows break ties only. At 32 they can offset one request. Above 32 they can outweigh it.
 
-The gauge sums remaining admitted prefill rows, including rewind and in-flight rows until wave commit. It excludes queued, staging, cancelled, health and decode requests. The snapshot skips full metrics collection, LMCache queries and GPU synchronization. See [wave order](architecture.md#deepseek-v41-flash).
+**Estimated backlog** counts queued prompts in full. Staging credits pinned local hits. Ready requests credit installed hits. Both include rewind. Future hits can reduce actual work. Admitted rows count until [wave commit](architecture.md#deepseek-v41-flash). Health, cancelled, aborted and decode jobs contribute nothing.
 
-Envoy forwards shared controls, `/metrics` and `GET /metrics/dep_prefill` to rank 0 without EPP. The gateway returns all four labelled gauges. Direct `sglang-server --port B` starts rank listeners at `B` without a gateway. TP4 and TEP4 keep one endpoint.
+Envoy routes controls and metrics to rank 0 without EPP. It replaces client markers with `X-Sglang-Ext-Proc: trailers` for inference. EPP receives `FULL_DUPLEX_STREAMED` requests, response headers and [trailers](architecture.md#http-transport-and-sglang-api-invariants). Response bodies bypass EPP (`NONE`). EPP validates and removes the completion marker. The 5 s timeout covers response processing events. Requests can take longer.
 
-Wait for `gateway_ready=1` and `server_ready` in the launch log. Use the reported gateway URL for [replay preflight](performance.md#short-agentx-plugin-comparisons) and [live tests](development.md#plugin-boundaries-and-verification). Preserve `gateway_logs`. Send `SIGTERM` to the launcher to drain all services.
+Wait for `gateway_ready=1` and `server_ready`. Use the gateway URL for [preflight](performance.md#short-agentx-plugin-comparisons) and [live tests](development.md#plugin-boundaries-and-verification). Preserve `gateway_logs`. Send `SIGTERM` to the launcher. Check final snapshots and child exits. File discovery skips EPP’s `--drain-timeout=1s` wait.
 
 ## Native memory checks
 
-All topologies default to host Engram and [tiered LMCache](plugins.md#deepseek-external-kv-storage). The launcher accepts `--engram-host-offload` with optional separated or attached Boolean (`true|false|1|0|on|off`). Use `--no-engram-host-offload` for HBM P2P. `--lmcache-disable` affects only KV storage. Pass custom limits directly to `sglang-server`.
+All topologies default to host Engram and [tiered LMCache](plugins.md#deepseek-external-kv-storage). `--engram-host-offload` accepts attached or separate values (`true|false|1|0|on|off`). Prefix Boolean-like executable names with `./`. `--no-engram-host-offload` selects HBM P2P. `--lmcache-disable` disables external KV reuse. Pass limits to `sglang-server`.
 
-Check `GET /server_info` before replay.
+Check `GET /server_info`. Allow [32 GiB spare](development.md#plugin-boundaries-and-verification) during Engram allocation.
 
-- For **Engram**, expect `engram_offload.enabled=true`, `host_bytes=202758032400` and the first GPU's `numa_node` for `backing=cumem_host_numa`. Allocation requires 32 GiB of spare host memory. Registered anonymous memory gives `mmap_thp_pinned`. Different backings give `mixed`. Node `-1` indicates unknown or inconsistent placement. `prefetch_overlap` and `background_ctas` (cap 24) describe scheduling. Actual overlap requires a trace.
-- **Page size** comes from the driver. `vmm_alignment_bytes` reports alignment. `huge_pages=true` requires full host `smaps` coverage. Driver records indicated 4 KiB pages across 96 DEP4 allocations and 384 GPU mappings. The observer did not inspect GPU page tables.
-- For **capacity**, require `dep_cache_pages_per_rank` ≥300,000 on DEP4 with host Engram. Under `lmcache`, require `enabled=true`, `ready=true` and `storage=dram_disk`. Check `dram_capacity_bytes` against `startup_mem_available_bytes` and `startup_shm_available_bytes`. `staging_capacity_bytes` repeats the DRAM capacity. Check `disk_capacity_bytes` against `startup_disk_available_bytes` and any smaller limit.
-- For **activity**, record `lmcache.pages_stored`, `pages_loaded`, `stores_partial`, `loads_busy` and `shm_population_failures`. Engine `lmcache_load_miss_pages` includes missing prefix hints. Under `lmcache.daemon`, verify `healthy`, `l2_adapter_count=1`, `l2_backend=fs_native` and `l2_use_odirect=true`. Track `l1_entries`, `l1_used_bytes`, `l2_used_bytes`, `spill_pages`, `spill_errors`, `disk_read_pages` and `disk_read_errors`. Report zero activity explicitly.
-- Use the [small-pool control](development.md#plugin-boundaries-and-verification) to exercise disk reads.
+- **Engram** requires `engram_offload.enabled=true` and `host_bytes=202758032400`. Expect the first GPU’s `numa_node` for `backing=cumem_host_numa`. Registered anonymous memory gives `mmap_thp_pinned`. Different backings give `mixed`. Node `-1` indicates unknown or inconsistent placement. Check `prefetch_overlap` and `background_ctas` (cap 24). [Measure overlap](performance.md#operator-qualification) separately.
+- **Page size** follows driver policy. `vmm_alignment_bytes` measures alignment. `huge_pages=true` requires full host `smaps` coverage. Driver evidence indicated 4 KiB across 96 DEP4 allocations and 384 mappings without inspecting GPU page tables.
+- **Capacity** requires DEP4 `dep_cache_pages_per_rank` ≥300,000. Expect `lmcache.enabled=true`, `ready=true` and `storage=dram_disk`. Compare `dram_capacity_bytes` and `disk_capacity_bytes` against [limits](plugins.md#deepseek-external-kv-storage) from `startup_mem_available_bytes`, `startup_shm_available_bytes` and `startup_disk_available_bytes`. `staging_capacity_bytes` repeats `dram_capacity_bytes`.
+- Verify [LMCache counters and disk control](development.md#plugin-boundaries-and-verification).
 
 ## Host setup, launch, and replay
 
-Confirm an idle NUMA-aligned B200 quad (0–3 or 4–7). Stage the trace before offline replay.
+Use B200s 0–3 or 4–7 on one NUMA node. The launcher sorts physical cores by lowest allowed sibling. With ≥8 cores, EPP gets the last two, Envoy the preceding two. Native and LMCache share the rest. Fewer cores or missing topology force sharing (`cpu_sharing`).
 
 ```bash
 export PATH="/data1/shared/dongwu.chen/bin:$PATH"
@@ -96,9 +95,9 @@ bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 17384 \
     --topology dep4 > "$server_log" 2>&1
 ```
 
-Run the client separately with matching `server_log`, `arm` and `server_url` (`server_ready`). Use `native` on port 17384 or `vllm` on 8000. Leave `AGENTX_CONCURRENCY` unset.
+Match `server_log`, `arm` and `server_url` (`server_ready`). Use `native` on port 17384 or `vllm` on 8000. Leave `AGENTX_CONCURRENCY` unset.
 
-Keep both LMCache tiers enabled. For diagnostics, substitute `deepseek-v41-c128-screen` and `--screen` below. Record external activity. Review the screen before formal replay. Require zero errors, clean shutdown and no headline regression against `082c5b54`.
+Keep both tiers enabled. Record external activity. For the 1,200 s diagnostic, substitute `deepseek-v41-c128-screen` and `--screen` for `deepseek-v41-c128` and `--require-valid`. Proceed only without material throughput or P90 interactivity regression. Require zero formal errors, clean shutdown and no headline regression against `082c5b54`.
 
 ```bash
 run=$(mktemp -d "$PWD/artifacts/deepseek-v41-${arm}.XXXXXX")
@@ -110,7 +109,7 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 --concurrency 128 \
 
 ## DEP4 gateway screen
 
-The 1,200 s c=128 screens used 333,538 pages/rank. Only `68345b85a1` used prefill scoring and the new wave order. CPU overlap in all tiered runs limits attribution. The archived control also saw GPU contention.
+Historical c=128 screens ran 1,200 s with 333,538 pages/rank. CPU overlap limits attribution. The archived control saw GPU contention.
 
 | Configuration | Output / input tok/s/chip | P90 TTFT / ITL (ms) | P90 tok/s/user | KV hit |
 | --- | ---: | ---: | ---: | ---: |
@@ -118,15 +117,22 @@ The 1,200 s c=128 screens used 333,538 pages/rank. Only `68345b85a1` used prefil
 | Tiered direct `52101754da` | 1,372.11 / 145,473.62 | 1,081.55 / 13.279 | 59.99 | 95.554% |
 | Tiered gateway `bbbb555a28` | 1,357.47 / 142,603.12 | 1,131.15 / 13.236 | 59.26 | 95.475% |
 | `bbbb555a28` vs. direct | −1.07% / −1.97% | +4.59% / −0.32% | −1.22% | −0.079 pp |
-| Tuned gateway `68345b85a1` (diagnostic) | 1,351.27 / 141,456.02 | 837.65 / 13.558 | 60.29 | 95.488% |
+| Gateway `68345b85a1` (admitted prefill weight 0.13) | 1,351.27 / 141,456.02 | 837.65 / 13.558 | 60.29 | 95.488% |
+| Combined fixes `d804ae8f5f` (failed screen) | 1,362.62 / 144,884.57 | 1,526.80 / 12.901 | 57.59 | 95.522% |
+| Combined release `6fa43988` | 1,369.13 / 145,448.61 | 1,032.84 / 12.851 | 60.87 | 95.573% |
+| Hold threshold `2530922c` | 1,357.36 / 145,424.61 | 922.11 / 13.115 | 61.74 | 95.564% |
 
-The `bbbb555a28` gateway finalized 6,738 profiling turns without errors. All 8,164 EPP assignments matched Envoy counts by rank. None of 1,521 sessions switched ranks.
+`bbbb555a28` recorded 6,738 error-free turns and 8,164 matched assignments. All 1,521 sessions retained affinity.
 
-Compared with `bbbb555a28`, P90 TTFT fell 25.95% on `68345b85a1`, but P90 ITL rose 2.43%. Turns with TTFT above 20 s increased from 1 to 7. Among 325 matched turns with equal cached and output counts and 8,193–16,384 uncached control tokens, P90 TTFT rose from 4,428 to 6,176 ms.
+`68345b85a1` versus `bbbb555a28` cut P90 TTFT 25.95% but raised ITL 2.43%. Waits over 20 s rose from one to seven. Among 325 matched turns with 8,193–16,384 uncached control tokens, P90 TTFT rose from 4,428 to 6,176 ms.
+
+`d804ae8f5f` failed against `68345b85a1` with 82.27% higher P90 TTFT despite 4.85% lower ITL. See [matched cohorts](lessons.md#l025--fitting-prefill-chunks-bypassed-the-fairness-limit).
+
+Compared with `6fa43988`, the [`2530922c` screen](performance.md#two-heavy-ranks) recorded 10.72% lower P90 TTFT and 2.06% higher P90 ITL.
 
 ## Formal DEP4 result
 
-**`submission_valid=true`, failed parity.** The 3,600 s c=128 gateway run achieved 100% TTFT and ITL duration coverage. Changes use unrounded candidate scores against published baseline values. Displayed figures are rounded.
+**Historical `bbbb555a28`, `submission_valid=true`, failed parity.** The 3,600 s c=128 run achieved 100% TTFT and ITL duration coverage. Deltas use unrounded scores against published baselines.
 
 | Metric | Sealed `082c5b54` | Gateway `bbbb555a28` | Change |
 | --- | ---: | ---: | ---: |

@@ -56,21 +56,31 @@ Plugins load with `RTLD_NOW | RTLD_LOCAL` and unload in reverse-topological orde
 
 ### DeepSeek external KV storage
 
-HBM exports write directly to shared DRAM. At ≥80% committed slot occupancy, a worker moves eligible LRU pages to disk until occupancy falls to ≤70%. Native `LMCacheFSClient` uses `O_DIRECT`. Reads verify CRC32 over the padded slot and discard corrupt entries. Disk hits return to HBM through temporary DRAM without persistent duplication.
+After loading, cap `MemAvailable` by ancestor cgroup headroom. Apply smaller limits before rounding. Each tier needs one 229,376-byte slot (227,840-byte payload).
 
-After model loading, the plugin limits `MemAvailable` by cgroup headroom, including ancestors. DRAM gets at most half that amount, capped by available `/dev/shm` space and rounded down to 4,096 bytes. Disk gets half the free space rounded down to 229,376-byte slots (227,840-byte payload). Smaller limits apply before rounding. Each tier needs at least one slot. The disk root must support direct I/O on a disk filesystem.
+| Tier | Startup limit |
+| --- | --- |
+| DRAM | `min(adjusted_RAM/2, free_shm − min(1 GiB, floor(free_shm/20)))` using available `/dev/shm` bytes. Round down to 4,096 bytes. |
+| Disk | Half the available disk space rounded down to whole slots, capped at 262,144 files (56 GiB). Requires `O_DIRECT`. |
+
+HBM exports directly to shared DRAM. At ≥80% committed occupancy, spill eligible LRU pages to ≤70%. Stores reserve `min(64, slots − ceil(0.8 × slots))` DRAM slots for reads, including staging. One `LMCacheFSClient` reads ≤4 keys concurrently per ordered batch. Another handles spills. Discard entries failing padded-slot CRC32. Reverse touches favor prefix roots. Disk hits use temporary DRAM.
+
+Deploy matching native plugin and Python bridge (private protocol v4). Contention preserves prefix hints. Fatal spill or uncertain disk completion terminates the daemon.
+
+**Idle reset or flush** drains work including metrics probes. Only confirmed CLEAR advances the engine epoch and cumulative `clears`. Disk denial preserves `salt_gen`. Failed attachment or uncertain CLEAR disables reuse and hides hints. Retry while idle after daemon loss or failed startup. Recovery requires daemon retirement, then same-connection HELLO and CLEAR (`salt_gen=1`).
 
 | Server option | Required behavior |
 | --- | --- |
 | `--lmcache-disable` | Disable external KV reuse independently of Engram. |
-| `--lmcache-dram-gb` | Lower the DRAM cap in GiB. |
-| `--lmcache-disk-dir` | Set the disk root (default `/data0/shared/dongwu.chen/tmp`). |
-| `--lmcache-disk-gb` | Lower the disk cap in GiB. |
+| `--lmcache-dram-gb` | Lower DRAM cap (GiB). |
+| `--lmcache-disk-dir` | Disk root (default `/data0/shared/dongwu.chen/tmp`). |
+| `--lmcache-disk-gb` | Lower disk cap (GiB). |
 | `--lmcache-min-load-pages` | Minimum prefix pages, 1–65,536 (default 4). |
 | `--lmcache-io-threads` | Asynchronous workers, 1–16 (default 2). |
-| `--lmcache-python`, `--lmcache-socket` | Override the interpreter or control socket. |
+| `--lmcache-python` | Python wrappers must preserve inherited socket FD 3. |
+| `--lmcache-socket` | Unused Linux AF_UNIX path ≤107 bytes. Parent must support private subdirectories and `RENAME_NOREPLACE`. Foreign sockets block recovery until removed. |
 
-Both disk options are supported again. Replace retired `--lmcache-staging-gb` with `--lmcache-dram-gb`. See [runtime checks](deepseek-v41-agentx.md#native-memory-checks).
+Replace retired `--lmcache-staging-gb` with `--lmcache-dram-gb`. See [runtime checks](deepseek-v41-agentx.md#native-memory-checks).
 
 ## Dynamic plug, unplug, and incremental hot-reload
 
@@ -95,7 +105,7 @@ Use these rules when adding features so the framework stays modular, hot-swappab
 
 ### When to add to an existing plugin
 
-Add a feature to an existing plugin when **all three** hold: (1) it shares the same lifecycle and state boundary, (2) it introduces no heavy optional external runtime, and (3) the plugin stays at or below a **24,000 physical LOC soft buffer** (keeping 6,000 lines of headroom under the hard 30,000-line cap).
+Extend a plugin only within its lifecycle and state boundary. Introduce no heavy optional runtime. Keep the 24,000-line soft limit and 6,000-line headroom.
 
 | Feature area | Target plugin |
 | --- | --- |

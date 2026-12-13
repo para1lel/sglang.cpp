@@ -86,21 +86,23 @@ bash tools/build.sh --deepseek-v41 --offline \
 
 DEP4, TP4, and TEP4 enable two independent uses of host memory by default.
 
-- **Engram weights.** All four GPUs share two tables in host memory (about 189 GiB total). The loader requires 32 GiB of additional available RAM. The driver selects the page size for CUDA virtual memory mappings. Use `--no-engram-host-offload` or `--engram-host-offload=false` to shard the tables across GPU memory. Use `--engram-host-offload` to select host memory explicitly.
+- **Engram weights.** All four GPUs share two tables in host memory (about 189 GiB total). The loader checks for 32 GiB of spare RAM system-wide and on the selected NUMA node when placement is fixed. The driver selects the page size for CUDA virtual memory mappings. Use `--no-engram-host-offload` or `--engram-host-offload=false` to shard the tables across GPU memory. The bare `--engram-host-offload` flag enables host placement. The launcher also accepts a boolean value (`true`, `false`, `1`, `0`, `on`, `off`). Use a space or `=` before the value.
 - **Prefix KV cache.** Standalone CPU-only LMCache `v0.5.9` stores reusable KV pages directly in shared DRAM. At 80% DRAM occupancy, LMCache moves the least recently used pages to disk until occupancy falls to 70%. On a disk hit, LMCache reads the page through a temporary DRAM buffer and keeps the cached copy on disk. Pass `--lmcache-disable` to disable the LMCache daemon and both tiers. This leaves Engram placement unchanged.
 
-LMCache requires Python and a tmpfs at `/dev/shm`. It sets both capacity limits at startup.
+LMCache requires Python and a tmpfs at `/dev/shm`. It sets both capacity limits at startup. Each tier needs room for at least one 229,376-byte slot. Fatal spill failures stop the daemon and clear `lmcache.ready`.
 
 | Tier | Default capacity | `sglang-server` options |
 | --- | --- | --- |
-| DRAM | Half the smaller of Linux `MemAvailable` and remaining cgroup memory, capped by free space in `/dev/shm` | Use `--lmcache-dram-gb N` to reduce the cap in GiB. |
-| Disk | Half the free space on the filesystem containing `/data0/shared/dongwu.chen/tmp`, rounded down to whole 229,376-byte slots | Use `--lmcache-disk-dir PATH` to select the directory. Use `--lmcache-disk-gb N` to reduce the cap in GiB. |
+| DRAM | Half the smaller of Linux `MemAvailable` and remaining cgroup memory. Free space in `/dev/shm` also limits capacity after a reserve of 5% of that space or 1 GiB, whichever is smaller. | Use `--lmcache-dram-gb N` to reduce the cap in GiB. |
+| Disk | Half the free space on the selected filesystem, rounded down to whole slots and capped at 262,144 slots (56 GiB). The default directory is `/data0/shared/dongwu.chen/tmp`. | Use `--lmcache-disk-dir PATH` to select the directory. Use `--lmcache-disk-gb N` to reduce the cap in GiB. |
 
 Remove `--lmcache-staging-gb` from existing launch commands. The server rejects this retired option.
 
 ### Launch DEP4 through the llm-d gateway
 
-Set `GPU_UUIDS` to four locally connected B200 UUIDs in rank order, separated by commas. Install the pinned loopback build of the llm-d endpoint picker `1.1.0` and Envoy `1.40.2` once. The launcher verifies both binaries before starting TP1/DP4/EP4 with K5 DSpark.
+Set `GPU_UUIDS` to the B200 UUIDs for GPUs 0–3 or 4–7 on one NUMA node in rank order, separated by commas. Run the installer even if you have the earlier loopback build. It pins the llm-d endpoint picker (EPP) `llm-d-epp-1.1.0-loopback-trailers` and Envoy `1.40.2`. The launcher verifies both binaries before starting TP1/DP4/EP4 with K5 DSpark.
+
+To limit the allowed CPU list, export `AGENTX_SERVER_CPUS` before launch.
 
 ```bash
 bash benchmarks/agentx/install-llmd.sh
@@ -110,7 +112,11 @@ CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?set four B200 UUIDs}" \
     ./build/deepseek-v41/install/bin/runtime.json --topology dep4
 ```
 
-Wait for `server_ready=http://127.0.0.1:17384`. Use this Envoy URL for AgentX. Keep the next seven loopback ports private. One `sglang-server` process serves ranks 0–3 on ports 17385–17388. The picker uses ports 17389–17391 for gRPC, health, and metrics. Reuse the same `x-correlation-id` header value across turns for session affinity. For new sessions, the picker weighs each eligible rank’s active request count and remaining admitted prefill rows.
+The launcher groups allowed CPU threads by physical core and orders cores by their lowest allowed CPU ID. With at least eight physical cores, EPP gets the last two cores and Envoy gets the preceding two, including all allowed sibling threads on each core. The native server and LMCache share the remaining cores. With fewer cores or unavailable topology, all roles share the full allowed CPU list and the launcher logs the reason in `cpu_sharing`.
+
+Wait for `gateway_ready=1` and `server_ready=http://127.0.0.1:17384`. Use this Envoy URL for AgentX. Keep the next seven loopback ports private. One `sglang-server` process serves ranks 0–3 on ports 17385–17388. The picker uses ports 17389–17391 for gRPC, health, and metrics.
+
+Reuse the same `X-Correlation-ID` header value across turns for session affinity. Omit `data_parallel_rank`. For new sessions, the picker weighs active request counts and estimated pending prefill rows, including queued and staging requests. Envoy forwards response bodies directly to clients. The picker uses internal response trailers to track completion without receiving generated text.
 
 Starting `sglang-server` directly bypasses the gateway. Each DEP4 port selects one rank, starting with rank 0 at `--port`. Direct serving can run without Python with `--lmcache-disable`. The [native DEP4 gateway launcher](docs/deepseek-v41-agentx.md#native-dep4-gateway) still requires Python.
 

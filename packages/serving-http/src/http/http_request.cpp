@@ -19,7 +19,6 @@ using Sv = std::string_view;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-constexpr std::size_t kMaxHdr = 65536;
 constexpr auto kHeaderTimeout = 5s;
 constexpr auto kBodyTimeout = 10s;
 
@@ -118,11 +117,20 @@ void parse_connection(Sv value, ParsedHttpReq& r) {
     }
 }
 
-void apply_hdr(Sv h, ParsedHttpReq& r) {
+void parse_content_length(Sv value, ParsedHttpReq& r) {
+    std::size_t n = 0;
+    if (r.content_length || !parse_num(value, n, std::size_t{1} << 30))
+        set_bad_hdr(r, "Invalid Content-Length");
+    else
+        r.content_length = n;
+}
+
+void apply_hdr(Sv h, ParsedHttpReq& r, bool marker_only) {
     const auto col = h.find(':');
     const Sv k = h.substr(0, col);
     if (col == Sv::npos || k.empty() || !std::all_of(k.begin(), k.end(), tok_char)) {
-        set_bad_hdr(r, "Invalid HTTP header");
+        if (!marker_only)
+            set_bad_hdr(r, "Invalid HTTP header");
         return;
     }
     const Sv v = trim_ows(h.substr(col + 1));
@@ -130,6 +138,8 @@ void apply_hdr(Sv h, ParsedHttpReq& r) {
         r.trailers = !r.ext_proc && v == "trailers";
         r.ext_proc = true;
     }
+    if (marker_only)
+        return;
     if (std::any_of(v.begin(), v.end(),
                     [](unsigned char c) { return (c < 32 && c != '\t') || c == 127; })) {
         set_bad_hdr(r, "Invalid HTTP header value");
@@ -143,11 +153,7 @@ void apply_hdr(Sv h, ParsedHttpReq& r) {
     } else if (low_eq(k, "connection")) {
         parse_connection(v, r);
     } else if (low_eq(k, "content-length")) {
-        std::size_t n = 0;
-        if (r.content_length || !parse_num(v, n, std::size_t{1} << 30))
-            set_bad_hdr(r, "Invalid Content-Length");
-        else
-            r.content_length = n;
+        parse_content_length(v, r);
     } else if (low_eq(k, "content-type")) {
         if (r.content_type)
             set_bad_hdr(r, "Expected one Content-Type header");
@@ -182,18 +188,24 @@ void parse_request_line(Sv line, ParsedHttpReq& r) {
         r.query = tgt.substr(q + 1);
 }
 
-void parse_hdrs(Sv blk, ParsedHttpReq& r) {
+void parse_hdrs(Sv blk, ParsedHttpReq& r, bool marker_only = false) {
     const auto rl = blk.find("\r\n");
-    parse_request_line(blk.substr(0, rl), r);
+    if (!marker_only)
+        parse_request_line(blk.substr(0, rl), r);
     for (std::size_t p = rl == Sv::npos ? blk.size() : rl + 2; p < blk.size();) {
         const auto nl = std::min(blk.find("\r\n", p), blk.size());
-        apply_hdr(blk.substr(p, nl - p), r);
+        apply_hdr(blk.substr(p, nl - p), r, marker_only);
         p = nl + 2;
     }
-    if (r.host.empty())
+    if (!marker_only && r.host.empty())
         set_bad_hdr(r, "Missing Host header");
 }
+}
 
+bool wants_trailers(Sv headers) {
+    ParsedHttpReq r;
+    parse_hdrs(headers, r, true);
+    return r.trailers;
 }
 
 ReadSt RequestReader::read_more(Str& out, std::size_t cap, Clock::time_point deadline) const {

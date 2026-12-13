@@ -3,6 +3,8 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import socket
+import struct
 import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
@@ -231,6 +233,13 @@ def test_cross_port_abort_and_busy_cache_control(gateway: Gateway) -> None:
         assert frame["meta_info"]["finish_reason"] is None
         busy = control.request("POST", "/reset_prefix_cache", payload={})
         assert busy.status == HTTP_CONFLICT, busy.body
+        duplicate = control.request(
+            "POST",
+            "/generate",
+            payload={**NATIVE, "text": ["One", "Two"], "rid": [str(uuid4()), rid]},
+        )
+        assert duplicate.status == HTTP_BAD_REQUEST, duplicate.body
+        assert "rid" in duplicate.json()["error"]
         aborted = control.request("POST", "/abort_request", payload={"rid": rid})
         assert aborted.status == HTTP_OK, aborted.body
         rest = [event.data for event in events]
@@ -239,6 +248,32 @@ def test_cross_port_abort_and_busy_cache_control(gateway: Gateway) -> None:
         assert json.loads(rest[-2])["meta_info"]["finish_reason"]["type"] == "abort"
     _expect_cancelled(gateway.client, before, {0})
     assert gateway.client.ok_json("POST", "/reset_prefix_cache", {})["reset"] is True
+
+
+def test_backend_reset_cancels_active_stream(gateway: Gateway) -> None:
+    backend = gateway.backends[0]
+    before = _snapshot(gateway.client)
+    address = backend.base_url.removeprefix("http://")
+    payload = {
+        **NATIVE,
+        "stream": True,
+        "sampling_params": {"max_new_tokens": STREAM_TOKENS, "ignore_eos": True},
+    }
+    with closing(http.client.HTTPConnection(address, timeout=backend.timeout)) as conn:
+        conn.request("POST", "/generate", json.dumps(payload), {"Content-Type": "application/json"})
+        assert conn.sock is not None
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with conn.getresponse() as response:
+            assert response.status == HTTP_OK
+            assert response.headers.get_content_type() == "text/event-stream"
+            line = next(line for line in response if line.startswith(b"data: "))
+            frame = json.loads(line.removeprefix(b"data: "))
+            assert frame["output_ids"]
+            assert frame["meta_info"]["finish_reason"] is None
+            active = _snapshot(gateway.client)
+            _expect_routed(before, active, 0)
+            assert active["active"][0] == 1
+    _expect_cancelled(gateway.client, before, {0})
 
 
 def test_gateway_inflight_placement_affinity_and_disconnect(gateway: Gateway) -> None:

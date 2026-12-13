@@ -1,11 +1,9 @@
 #include "sglang/serving_http/endpoints.h"
 #include <array>
-#include <cerrno>
 #include <charconv>
 #include <ctime>
 #include <poll.h>
 #include <random>
-#include <sys/socket.h>
 #include <unistd.h>
 
 namespace sglang::serving_http {
@@ -602,14 +600,8 @@ TokenizationRoute tokenization_route(Sv p, bool post) {
 bool disconnected(const Socket& s) {
     if (s.wire_ == Wire::failed || stopped(s))
         return true;
-    pollfd p(s.fd_, POLLIN | POLLRDHUP, 0);
-    if (::poll(&p, 1, 0) <= 0)
-        return false;
-    const auto ev = static_cast<unsigned>(p.revents);
-    char ch = 0;
-    return (ev & (kTerm | static_cast<unsigned>(POLLRDHUP))) != 0U ||
-           ((ev & static_cast<unsigned>(POLLIN)) != 0U &&
-            ::recv(s.fd_, &ch, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
+    pollfd p{s.fd_, 0, 0};
+    return ::poll(&p, 1, 0) > 0 && (static_cast<unsigned>(p.revents) & kTerm) != 0U;
 }
 bool wjson(const Socket& s, Sv st, Sv body, bool head) {
     return write_resp(s, st, kJson, body, "", head);
@@ -661,6 +653,9 @@ bool EventStream::fail_wire() const {
     return false;
 }
 bool EventStream::start() {
+    return batch_ != Batch::discarded && open();
+}
+bool EventStream::open() {
     if (started())
         return conn_->wire_ == Wire::streaming;
     if (conn_->wire_ != Wire::idle)
@@ -681,17 +676,19 @@ bool EventStream::send(Sv data) {
     return true;
 }
 bool EventStream::poll() {
-    if (started() && conn_->wire_ != Wire::streaming)
+    if (batch_ == Batch::discarded || (started() && conn_->wire_ != Wire::streaming))
         return false;
     if (disconnected(*conn_))
         return fail_wire();
-    if (!buf_.empty())
-        return flush();
     return !last_ || fmt_ != Format::sse || Clock::now() - *last_ < 15s || send(": keep-alive\n\n");
 }
 bool EventStream::write(Sv payload, Opt<Sv> ev) {
     if (!start())
         return false;
+    append(payload, ev);
+    return batch_ == Batch::pending || flush();
+}
+void EventStream::append(Sv payload, Opt<Sv> ev) {
     const bool sse = fmt_ == Format::sse;
     const bool named = sse && ev && !ev->empty();
     const auto extra =
@@ -703,16 +700,17 @@ bool EventStream::write(Sv payload, Opt<Sv> ev) {
         cat(buf_, "data: ", payload, "\n\n");
     else
         cat(buf_, payload, "\n");
-    discarded_ = false;
-    return corked_ || flush();
 }
-void EventStream::begin_batch() {
-    corked_ = true;
+bool EventStream::begin_batch() {
+    if (batch_ != Batch::ready)
+        return false;
+    batch_ = Batch::pending;
+    return true;
 }
 bool EventStream::flush() {
-    corked_ = false;
-    if (conn_->wire_ == Wire::failed)
+    if (batch_ == Batch::discarded || conn_->wire_ == Wire::failed)
         return false;
+    batch_ = Batch::ready;
     if (buf_.empty())
         return true;
     const bool ok = send(buf_);
@@ -720,34 +718,41 @@ bool EventStream::flush() {
     return ok;
 }
 void EventStream::cancel_batch() noexcept {
-    corked_ = false;
-    discarded_ = true;
+    batch_ = Batch::discarded;
     buf_.clear();
+    conn_->record_response(0, true);
+}
+bool EventStream::wave(int op) {
+    if (op > 0)
+        return begin_batch();
+    if (op == 0)
+        return flush();
+    cancel_batch();
+    return true;
 }
 bool EventStream::end() {
-    if (!started())
+    if (!started() || batch_ != Batch::ready)
         return false;
     if (conn_->wire_ != Wire::streaming)
         return conn_->wire_ == Wire::complete;
-    if (discarded_ || !flush() || disconnected(*conn_) ||
-        !finish_chunks(conn_->fd_, trailers(*conn_), conn_->stop_))
+    return finish_wire();
+}
+bool EventStream::end_error(std::initializer_list<Event> events) {
+    if (events.size() == 0 || !open())
+        return false;
+    cancel_batch();
+    for (const auto& event : events)
+        append(event.payload, event.name);
+    return send(buf_) && finish_wire();
+}
+bool EventStream::finish_wire() {
+    if (disconnected(*conn_) || !finish_chunks(conn_->fd_, trailers(*conn_), conn_->stop_))
         return fail_wire();
     conn_->wire_ = Wire::complete;
     return true;
 }
 std::function<bool(int)> wave_batch(EventStream& st, bool enabled) {
-    return [&st, enabled](int op) {
-        if (!enabled)
-            return true;
-        if (op > 0) {
-            st.begin_batch();
-            return true;
-        }
-        if (op == 0)
-            return st.flush();
-        st.cancel_batch();
-        return true;
-    };
+    return [&st, enabled](int op) { return !enabled || st.wave(op); };
 }
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb) {
     const MediaViews vs(pr.parts);

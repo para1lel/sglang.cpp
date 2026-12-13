@@ -145,6 +145,10 @@ bool want(const Socket& s, Sv st, Sv ty, Sv m);
 
 struct EventStream {
     enum class Format { sse, ndjson };
+    struct Event {
+        Sv payload;
+        Opt<Sv> name = kNo;
+    };
     const Socket* conn_;
     explicit EventStream(const Socket& c, Format f = Format::sse);
     ~EventStream();
@@ -156,18 +160,23 @@ struct EventStream {
     bool start();
     bool poll();
     bool write(Sv payload, Opt<Sv> ev = kNo);
-    void begin_batch();
+    bool begin_batch();
     bool flush();
     void cancel_batch() noexcept;
+    bool wave(int op);
     bool end();
+    bool end_error(std::initializer_list<Event> events);
 
   private:
+    enum class Batch { ready, pending, discarded };
     bool fail_wire() const;
+    bool open();
     bool send(Sv data);
+    void append(Sv payload, Opt<Sv> ev);
+    bool finish_wire();
     Format fmt_;
     Opt<std::chrono::steady_clock::time_point> last_;
-    bool corked_ = false;
-    bool discarded_ = false;
+    Batch batch_ = Batch::ready;
     Str buf_;
 };
 std::function<bool(int)> wave_batch(EventStream& st, bool enabled = true);
@@ -270,6 +279,7 @@ void complete_responses(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv
 std::shared_ptr<ROut> make_responses_output(const Socket& c, EventStream& s, const RReq& rq,
                                             const TextRequest& t);
 bool ro_ctl(ROut& o, int op);
+void ro_wave(ROut& o, int op);
 bool ro_accept(ROut& o, const ChatOutputEvent& d);
 void ro_token(ROut& o, Sv p);
 void ro_finish(ROut& o, const char* reason, Sz tokens, const Dres& res, const Tokenizer& tok);

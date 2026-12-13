@@ -1,15 +1,19 @@
 #include "sglang/serving_http/http_transport.h"
 #include "sglang/json.h"
 #include "sglang/serving_http/detail/http_request.h"
+#include "sglang/serving_http/detail/http_write.h"
 #include "sglang/serving_http/service_control.h"
 #include "sglang/serving_http/telemetry.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <iomanip>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <new>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -26,6 +30,8 @@ namespace {
 
 using Str = std::string;
 using Sv = std::string_view;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
 
 using detail::ParsedHttpReq;
 using detail::ReadSt;
@@ -33,10 +39,82 @@ using detail::ReadSt;
 constexpr std::size_t kMaxConns = 512;
 constexpr int kIdle = -1;
 constexpr int kExit = -2;
-constexpr Sv kBusyResponse = "HTTP/1.1 503 Service Unavailable\r\n"
-                             "Content-Type: application/json\r\n"
-                             "Content-Length: 32\r\nConnection: close\r\n\r\n"
-                             R"({"error":"Too many connections"})";
+constexpr std::size_t kMaxRejects = 32;
+
+struct BusyReplies {
+    Str head = detail::busy_response(true, false);
+    Str marked = detail::busy_response(false, true);
+    Str regular = detail::busy_response(false, false);
+
+    Sv select(Sv headers) const {
+        if (headers.starts_with("HEAD "))
+            return head;
+        return detail::wants_trailers(headers) ? marked : regular;
+    }
+};
+
+bool retry_io(ssize_t n) {
+    return n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+struct Rejection {
+    std::array<char, detail::kMaxHdr> input{};
+    std::size_t used = 0;
+    std::size_t drain_left = 0;
+    Sv pending;
+    Clock::time_point deadline;
+    bool draining = false;
+
+    void start() {
+        used = 0;
+        pending = {};
+        draining = false;
+        deadline = Clock::now() + 500ms;
+    }
+
+    bool advance(pollfd& p, const BusyReplies& replies, std::size_t max_body) {
+        if (Clock::now() >= deadline)
+            return false;
+        if (p.revents == 0)
+            return true;
+        if (!pending.empty()) {
+            const auto n = send(p.fd, pending.data(), pending.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n <= 0)
+                return retry_io(n);
+            pending.remove_prefix(static_cast<std::size_t>(n));
+            if (!pending.empty())
+                return true;
+            if (shutdown(p.fd, SHUT_WR) != 0)
+                return false;
+            draining = true;
+            p.events = POLLIN;
+            deadline = Clock::now() + 1s;
+            return drain_left != 0;
+        }
+        if (draining) {
+            const auto n =
+                recv(p.fd, input.data(), std::min(drain_left, input.size()), MSG_DONTWAIT);
+            if (n <= 0)
+                return retry_io(n);
+            drain_left -= static_cast<std::size_t>(n);
+            return drain_left != 0;
+        }
+        const auto n = recv(p.fd, input.data() + used, input.size() - used, MSG_DONTWAIT);
+        if (n <= 0)
+            return retry_io(n);
+        const auto prev = used;
+        used += static_cast<std::size_t>(n);
+        const Sv bytes(input.data(), used);
+        const auto end = bytes.find("\r\n\r\n", prev > 3 ? prev - 3 : 0);
+        if (end == Sv::npos)
+            return used < input.size();
+        pending = replies.select(bytes.substr(0, end));
+        drain_left = max_body - std::min(max_body, used - (end + 4));
+        p.events = POLLOUT;
+        deadline = Clock::now() + detail::kWriteTimeout;
+        return true;
+    }
+};
 
 struct Responder {
     int fd;
@@ -196,7 +274,8 @@ HostRuntimeInfo query_host_runtime(const SglangHostV2* host, const ServiceState&
     return out;
 }
 
-Str runtime_json(const SglangHostV2* host, const ServiceControl& svc, Telemetry& tel) {
+Str runtime_json(const SglangHostV2* host, const ServiceControl& svc, Telemetry& tel,
+                 std::uint64_t overload_drops) {
     const auto st = svc.state();
     const auto info = query_host_runtime(host, st);
     if (info.epoch != 0)
@@ -211,7 +290,7 @@ Str runtime_json(const SglangHostV2* host, const ServiceControl& svc, Telemetry&
     else
         o << info.epoch;
     o << ",\"plugins\":" << info.plugins << ",\"active_requests\":" << st.active_requests
-      << ",\"epochs\":[";
+      << ",\"overload_drops\":" << overload_drops << ",\"epochs\":[";
     if (info.epoch != 0) {
         o << "{\"epoch\":" << info.epoch << ",\"plugins\":" << info.plugins << ",";
         write_win(o, sn);
@@ -257,6 +336,11 @@ struct HttpTransport::Impl {
     Telemetry* tel = nullptr;
     HttpApp* app = nullptr;
     std::vector<pollfd> pfds;
+    std::size_t listeners = 0;
+    std::size_t rejecting = 0;
+    std::array<Rejection, kMaxRejects> rejects;
+    const BusyReplies busy;
+    std::atomic<std::uint64_t> overload_drops{0};
     std::atomic<bool> stop_{false};
     std::array<ConnEntry, kMaxConns> readers;
     std::thread accept_th;
@@ -268,11 +352,12 @@ struct HttpTransport::Impl {
     void start(int dp_size) {
         if (port < 1 || dp_size < 1 || port > 65536 - dp_size)
             throw std::invalid_argument("Expected --port through --port + dp_size - 1 in 1..65535");
-        pfds.resize(static_cast<std::size_t>(dp_size) + 1, pollfd{-1, POLLIN, 0});
+        listeners = static_cast<std::size_t>(dp_size);
+        pfds.resize(listeners + 1 + rejects.size(), pollfd{-1, POLLIN, 0});
         for (int rank = 0; rank < dp_size; ++rank)
             pfds[static_cast<std::size_t>(rank)].fd = bind_loopback(port + rank);
-        pfds.back().fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (pfds.back().fd < 0)
+        pfds[listeners].fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (pfds[listeners].fd < 0)
             throw std::runtime_error("eventfd failed");
         for (int rank = 0; rank < dp_size; ++rank) {
             if (listen(pfds[static_cast<std::size_t>(rank)].fd, 512) != 0) {
@@ -293,7 +378,7 @@ struct HttpTransport::Impl {
         stop_.store(true);
         if (accept_th.joinable()) {
             constexpr std::uint64_t kOne = 1;
-            const auto ignored = write(pfds.back().fd, &kOne, sizeof(kOne));
+            const auto ignored = write(pfds[listeners].fd, &kOne, sizeof(kOne));
             (void)ignored;
             accept_th.join();
         }
@@ -336,6 +421,8 @@ struct HttpTransport::Impl {
                     reader.th = std::thread([this, &reader] { reader_loop(reader); });
                 } catch (const std::system_error&) {
                     break;
+                } catch (const std::bad_alloc&) {
+                    break;
                 }
             }
             reader.rank = rank;
@@ -344,16 +431,40 @@ struct HttpTransport::Impl {
             return;
         }
         svc->record_rejection();
-        static_cast<void>(
-            send(fd, kBusyResponse.data(), kBusyResponse.size(), MSG_DONTWAIT | MSG_NOSIGNAL));
+        for (std::size_t i = 0; i < rejects.size(); ++i) {
+            auto& p = pfds[listeners + 1 + i];
+            if (p.fd >= 0)
+                continue;
+            p = {fd, POLLIN, 0};
+            rejects[i].start();
+            ++rejecting;
+            return;
+        }
+        ++overload_drops;
         close(fd);
+    }
+
+    void advance_rejections() {
+        for (std::size_t i = 0; i < rejects.size() && !stop_.load(); ++i) {
+            auto& p = pfds[listeners + 1 + i];
+            auto& reject = rejects[i];
+            if (p.fd < 0 || reject.advance(p, busy, max_body))
+                continue;
+            if (!reject.draining)
+                ++overload_drops;
+            close(std::exchange(p.fd, -1));
+            --rejecting;
+        }
     }
 
     void accept_loop() {
         while (!stop_.load()) {
-            if (poll(pfds.data(), pfds.size(), 100) <= 0)
+            const auto count = rejecting == 0 ? listeners + 1 : pfds.size();
+            if (poll(pfds.data(), count, 100) < 0)
                 continue;
-            for (std::size_t i = 0; i + 1 < pfds.size() && !stop_.load(); ++i)
+            if (rejecting != 0)
+                advance_rejections();
+            for (std::size_t i = 0; i < listeners && !stop_.load(); ++i)
                 if ((static_cast<unsigned>(pfds[i].revents) & static_cast<unsigned>(POLLIN)) != 0U)
                     accept_one(static_cast<std::uint32_t>(i));
         }
@@ -563,7 +674,7 @@ struct HttpTransport::Impl {
         else if (!r.body.empty())
             reply("400 Bad Request", R"({"detail":"Expected an empty runtime request"})");
         else
-            reply("200 OK", runtime_json(host, *svc, *tel));
+            reply("200 OK", runtime_json(host, *svc, *tel, overload_drops.load()));
     }
 
     bool dispatch(int& fd, const ParsedHttpReq& r, std::uint32_t rank, ReadSt st) const {

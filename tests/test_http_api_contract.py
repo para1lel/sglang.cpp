@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+from uuid import uuid4
 
 import pytest
 from live_http import HTTP_OK, ApiClient
@@ -442,7 +443,34 @@ def test_openai_chat_tool_calling_and_reasoning(
         assert isinstance(json.loads(first_call["function"]["arguments"]), dict)
 
 
-def test_openai_responses_lifecycle(client: ApiClient, model_id: str) -> None:
+def _assert_response_id_conflict(client: ApiClient, model_id: str, resp_id: str) -> None:
+    events = client.stream_sse(
+        "POST",
+        "/v1/responses",
+        {
+            "model": model_id,
+            "input": "Count to five.",
+            "max_output_tokens": 6,
+            "request_id": resp_id,
+            "store": True,
+            "stream": True,
+        },
+    )
+    frames = [json.loads(event.data) for event in events]
+    assert [frame["sequence_number"] for frame in frames] == list(range(len(frames)))
+    types = [frame["type"] for frame in frames]
+    assert types[:2] == ["response.created", "response.in_progress"]
+    assert types[-1] == "response.failed"
+    assert {"response.failed", "response.completed", "response.incomplete"}.isdisjoint(types[:-1])
+    failed = frames[-1]["response"]
+    assert failed["id"] == resp_id
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "response_id_conflict"
+
+
+def test_openai_responses_lifecycle(
+    client: ApiClient, model_id: str, server_info: dict[str, Any]
+) -> None:
     created = client.ok_json(
         "POST",
         "/v1/responses",
@@ -466,6 +494,9 @@ def test_openai_responses_lifecycle(client: ApiClient, model_id: str) -> None:
     get_resp = client.request("GET", f"/v1/responses/{encoded_id}")
     if get_resp.status == HTTP_OK:
         assert get_resp.json()["id"] == resp_id
+        if server_info.get("frontend") == "cpp":
+            _assert_response_id_conflict(client, model_id, resp_id)
+            assert client.ok_json("GET", f"/v1/responses/{encoded_id}") == get_resp.json()
     else:
         _assert_json_client_error(get_resp)
 
@@ -555,6 +586,30 @@ def test_native_generate_post_put_and_stream(client: ApiClient) -> None:
     frames = [json.loads(ev.data) for ev in events[:-1]]
     assert frames
     assert all("text" in frame and "meta_info" in frame for frame in frames)
+
+
+def test_native_rid_batch_rollback(client: ApiClient, server_info: dict[str, Any]) -> None:
+    backend = client.backend(0, server_info["dp_size"])
+    payload = {
+        "input_ids": [[101], [102, 103], [104]],
+        "sampling_params": {"max_new_tokens": 1, "ignore_eos": True},
+    }
+    ids = [str(uuid4()) for _ in payload["input_ids"]]
+    for invalid in (ids[0], ""):
+        rejected = backend.request(
+            "POST", "/generate", payload={**payload, "rid": [*ids[:-1], invalid]}
+        )
+        assert rejected.status == HTTP_BAD_REQUEST, rejected.body
+        assert "rid" in rejected.json()["error"]
+        retry = backend.request("POST", "/generate", payload={**payload, "rid": ids})
+        assert retry.status == HTTP_OK, retry.body
+        items = retry.json_value()
+        assert isinstance(items, list)
+        for index, (item, rid) in enumerate(zip(items, ids, strict=True)):
+            assert item["index"] == index
+            assert item["meta_info"]["id"] == rid
+            assert item["meta_info"]["finish_reason"]["type"] == "length"
+            assert len(item["output_ids"]) == 1
 
 
 def test_native_abort_sessions_and_cache_controls(

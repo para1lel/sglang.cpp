@@ -582,7 +582,8 @@ struct ResponsesOutput {
     const TextRequest* txt;
     Str id;
     I64 created;
-    int seq = 0;
+    Sz seq = 0;
+    Opt<Sz> saved_seq;
     Vec<Str> output;
     bool text_only = true, first_tok = true, reasoning;
     Opt<Item> item;
@@ -622,9 +623,12 @@ struct ResponsesOutput {
     }
     bool ev(Sv ty, Str body) {
         const Str full = "response." + Str(ty);
-        return body.pop_back(),
-               cat(body, R"(,"type":)", qstr(full), R"(,"sequence_number":)", ts(seq++), "}"),
-               strm->write(body, full);
+        body.pop_back();
+        cat(body, R"(,"type":)", qstr(full), R"(,"sequence_number":)", ts(seq), "}");
+        if (!strm->write(body, full))
+            return false;
+        ++seq;
+        return true;
     }
     bool life(Sv ty, Sv envelope) {
         return ev(ty, jk("response", R(envelope)));
@@ -699,8 +703,9 @@ struct ResponsesOutput {
         } else if (!strm->started()) {
             responses_error(*conn, st, msg);
         } else {
-            conn->record_response(200, true);
-            terminal("failed", env("failed", "null", err));
+            const auto body = jk("response", R(env("failed", "null", err)), "type",
+                                 "response.failed", "sequence_number", saved_seq.value_or(seq));
+            strm->end_error({{body, "response.failed"}});
         }
     }
     bool store_final(const Str& ser) {
@@ -729,6 +734,12 @@ struct ResponsesOutput {
 std::shared_ptr<ROut> make_responses_output(const Socket& c, EventStream& s, const RReq& rq,
                                             const TextRequest& t) {
     return std::make_shared<ROut>(c, s, rq, t);
+}
+void ro_wave(ROut& o, int op) {
+    if (op > 0)
+        o.saved_seq = o.seq;
+    else if (op == 0)
+        o.saved_seq.reset();
 }
 bool ro_ctl(ROut& o, int op) {
     if (op == 0)

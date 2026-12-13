@@ -455,6 +455,7 @@ struct Registration {
         release();
     }
     void release();
+    void release_locked();
 };
 
 bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, OlReq& q,
@@ -646,18 +647,23 @@ struct NativeGenerate {
         auto reg = std::make_shared<Registration>(*this);
         reg->ids.reserve(rids.size());
         const Lk lk(mx);
-        for (auto& rid : rids) {
-            Str id;
-            if (rid) {
-                req(!rid->empty() && !ids.contains(*rid), "Duplicate or empty /generate rid");
-                id = std::move(*rid);
-            } else {
-                while (id.empty() || ids.contains(id))
-                    id = in.samples > 1 ? random_request_id("") : "gen-" + ts(next_id++);
+        try {
+            for (auto& rid : rids) {
+                Str id;
+                if (rid) {
+                    req(!rid->empty() && !ids.contains(*rid), "Duplicate or empty /generate rid");
+                    id = std::move(*rid);
+                } else {
+                    while (id.empty() || ids.contains(id))
+                        id = in.samples > 1 ? random_request_id("") : "gen-" + ts(next_id++);
+                }
+                auto e = std::make_unique<BatchRequestId>(std::move(id));
+                ids.emplace(e->value, e.get());
+                reg->ids.push_back(std::move(e));
             }
-            auto e = std::make_unique<BatchRequestId>(std::move(id));
-            ids.emplace(e->value, e.get());
-            reg->ids.push_back(std::move(e));
+        } catch (...) {
+            reg->release_locked();
+            throw;
         }
         return reg;
     }
@@ -708,6 +714,10 @@ void Registration::release() {
     if (owner == nullptr)
         return;
     const Lk lk(owner->mx);
+    release_locked();
+}
+
+void Registration::release_locked() {
     for (const auto& id : ids) {
         const auto it = owner->ids.find(id->value);
         if (it != owner->ids.end() && it->second == id.get())

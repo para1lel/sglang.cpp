@@ -1,4 +1,5 @@
 #include "sglang/serving_http/http_transport.h"
+#include "sglang/serving_http/detail/http_write.h"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -15,7 +16,6 @@ using Sv = std::string_view;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-constexpr auto kWriteTimeout = 2s;
 constexpr auto kStopPoll = 50ms;
 constexpr unsigned kTerminal = static_cast<unsigned>(POLLERR | POLLHUP | POLLNVAL);
 constexpr auto kSendFlags = static_cast<unsigned>(MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -56,7 +56,7 @@ bool send_part(int fd, Sv data, unsigned flags, const std::atomic<bool>* stop,
 }
 
 bool send_parts(int fd, std::initializer_list<Sv> parts, const std::atomic<bool>* stop) {
-    const auto deadline = Clock::now() + kWriteTimeout;
+    const auto deadline = Clock::now() + detail::kWriteTimeout;
     const auto* end = parts.end();
     while (end != parts.begin() && (end - 1)->empty())
         --end;
@@ -118,8 +118,11 @@ bool finish_chunks(int fd, bool trailers, const std::atomic<bool>* stop) {
     return send_all(fd, trailers ? kComplete : kEnd, stop);
 }
 
-bool write_http(int fd, Sv status, HttpPayload payload, Sv extra, bool close_conn, bool head,
-                const std::atomic<bool>* stop, bool trailers) {
+namespace {
+
+template <class Emit>
+auto emit_http(const Emit& emit, Sv status, HttpPayload payload, Sv extra, bool close_conn,
+               bool head, bool trailers) {
     const auto body = payload.body;
     const auto code = status.substr(0, 3);
     const bool no_length = code.starts_with('1') || code == "204" || code == "304";
@@ -131,11 +134,32 @@ bool write_http(int fd, Sv status, HttpPayload payload, Sv extra, bool close_con
     const auto headers =
         response_headers(status, payload.ctype, extra, close_conn, length, chunked, trailers);
     if (!chunked)
-        return send_parts(fd, {headers, no_body ? Sv{} : body}, stop);
+        return emit({headers, no_body ? Sv{} : body});
     if (body.empty())
-        return send_parts(fd, {headers, kComplete}, stop);
+        return emit({headers, kComplete});
     ChunkSize size{};
-    return send_parts(fd, {headers, size.encode(body.size()), body, "\r\n", kComplete}, stop);
+    return emit({headers, size.encode(body.size()), body, "\r\n", kComplete});
 }
 
+}
+
+bool write_http(int fd, Sv status, HttpPayload payload, Sv extra, bool close_conn, bool head,
+                const std::atomic<bool>* stop, bool trailers) {
+    const auto send = [fd, stop](std::initializer_list<Sv> parts) {
+        return send_parts(fd, parts, stop);
+    };
+    return emit_http(send, status, payload, extra, close_conn, head, trailers);
+}
+
+std::string detail::busy_response(bool head, bool trailers) {
+    const auto collect = [](std::initializer_list<Sv> parts) {
+        std::string response;
+        response.reserve(256);
+        for (const auto part : parts)
+            response.append(part);
+        return response;
+    };
+    constexpr HttpPayload kBusy{"application/json", R"({"error":"Too many connections"})"};
+    return emit_http(collect, "503 Service Unavailable", kBusy, {}, true, head, trailers);
+}
 }

@@ -159,6 +159,10 @@ def test_regular_error_empty_and_head(backend: Backend, marker: bytes) -> None:
         b"Content-Length: 0\r\nContent-Length: 0\r\n",
         b"Transfer-Encoding: chunked\r\n",
         b"Expect: 100-continue\r\n",
+        pytest.param(
+            b"Transfer-Encoding: chunked\r\nContent-Length: 2\r\n", id="chunked-with-length"
+        ),
+        pytest.param(b"Expect: 100-continue\r\nContent-Length: 2\r\n", id="expect-with-length"),
     ],
 )
 def test_parsed_header_errors(backend: Backend, marker: bytes, invalid: bytes) -> None:
@@ -191,6 +195,36 @@ def _events(body: bytes) -> list[str]:
     return events
 
 
+def test_complete_request_half_close(backend: Backend, marker: bytes) -> None:
+    budget = 3
+    params = {"max_new_tokens": budget, "temperature": 0, "ignore_eos": True}
+    for stream in (False, True):
+        payload = {"text": PROMPT, "sampling_params": params, "stream": stream}
+        request = _post("/generate", marker, payload)
+        with backend.connect() as sock, sock.makefile("rb") as peer:
+            if stream:
+                sock.sendall(request)
+            else:
+                sock.sendall(request[:-1])
+                ready = b"GET /ready HTTP/1.1\r\n" + ADDRESS + b"\r\n"
+                assert json.loads(_exchange(backend, ready, marked=False))["ready"] is True
+                sock.sendall(request[-1:])
+            sock.shutdown(socket.SHUT_WR)
+            body = _read(peer, HTTP_OK, marked=bool(marker), kind=SSE if stream else "")
+            assert peer.read(1) == b""
+        if stream:
+            events = _events(body)
+            assert events[-1] == "[DONE]"
+            frames = [json.loads(event) for event in events[:-1]]
+            assert all(frame["meta_info"]["finish_reason"] is None for frame in frames[:-1])
+            result = frames[-1]
+        else:
+            result = json.loads(body)
+        assert result["meta_info"]["finish_reason"]["type"] == "length"
+        assert result["meta_info"]["completion_tokens"] == budget
+        assert len(result["output_ids"]) == budget
+
+
 @pytest.mark.parametrize("path", ["/generate", "/v1/completions", "/v1/chat/completions"])
 def test_done_stream(backend: Backend, marker: bytes, path: str) -> None:
     payload: dict[str, Any] = {"model": backend.model, "max_tokens": 3, "temperature": 0}
@@ -214,6 +248,27 @@ def test_done_stream(backend: Backend, marker: bytes, path: str) -> None:
     assert all(reason is None for reason in reasons[:-1])
 
 
+def _assert_message_blocks(frames: list[dict[str, Any]]) -> None:
+    assert frames[-2]["type"] == "message_delta"
+    assert frames[-2]["delta"]["stop_reason"] in {"max_tokens", "end_turn"}
+    assert frames[-2]["usage"]["output_tokens"] > 0
+    index = 0
+    opened = False
+    for frame in frames[1:-2]:
+        assert frame["index"] == index
+        if frame["type"] == "content_block_start":
+            assert not opened
+            opened = True
+        elif frame["type"] == "content_block_delta":
+            assert opened
+        else:
+            assert frame["type"] == "content_block_stop"
+            assert opened
+            opened = False
+            index += 1
+    assert not opened
+
+
 @pytest.mark.parametrize("path", ["/v1/messages", "/v1/responses"])
 def test_typed_stream(backend: Backend, marker: bytes, path: str) -> None:
     if path == "/v1/messages":
@@ -224,10 +279,19 @@ def test_typed_stream(backend: Backend, marker: bytes, path: str) -> None:
         start, terminal = "response.created", {"response.completed", "response.incomplete"}
     request = _post(path, marker, {**payload, "model": backend.model, "stream": True})
     events = _events(_exchange(backend, request, marked=bool(marker), kind=SSE))
-    types = [json.loads(event)["type"] for event in events]
+    frames = [json.loads(event) for event in events]
+    types = [frame["type"] for frame in frames]
     assert types[0] == start
+    assert types.count(start) == 1
     assert types[-1] in terminal
     assert terminal.isdisjoint(types[:-1])
+    if path == "/v1/messages":
+        _assert_message_blocks(frames)
+    else:
+        assert [frame["sequence_number"] for frame in frames] == list(range(len(frames)))
+        assert types[1] == "response.in_progress"
+        assert "response.failed" not in types
+        assert frames[-1]["response"]["status"] == types[-1].removeprefix("response.")
 
 
 @pytest.mark.parametrize("path", ["/api/chat", "/api/generate"])

@@ -131,19 +131,30 @@ Str chat_scores(const Tokenizer& tok, const ScoreRow* rows, Sz n) {
 }
 
 struct AnthropicOut {
+    struct Cursor {
+        bool started = false;
+        Sz idx = 0;
+        Opt<K> blk;
+    };
     const Socket* c = nullptr;
     EventStream* st = nullptr;
     bool sm = false;
-    bool started = false;
     Sz pt = 0;
-    Sz idx = 0;
     Sz cached = 0;
     Sv model;
     Str id = random_request_id("msg_");
     Str thinking;
     Str text;
     Vec<Str> tools;
-    Opt<K> blk;
+    Cursor current;
+    Opt<Cursor> saved;
+
+    void wave(int op) {
+        if (op > 0)
+            saved = current;
+        else if (op == 0)
+            saved.reset();
+    }
 
     Str usage(Sz out) const {
         const auto rd = std::min(cached, pt);
@@ -151,30 +162,46 @@ struct AnthropicOut {
                   J(rd != 0U, rd));
     }
 
-    bool start(bool fl = false) {
-        if (!sm || started)
-            return true;
+    Str message_start(bool failed) const {
         const auto m =
             jk("id", id, "type", "message", "role", "assistant", "content", R("[]"), "model", model,
-               "usage", R(fl ? Str(R"({"input_tokens":0,"output_tokens":0})") : usage(0)));
-        return started = st->start() &&
-                         st->write(jk("message", R(m), "type", "message_start"), "message_start");
+               "usage", R(failed ? Str(R"({"input_tokens":0,"output_tokens":0})") : usage(0)));
+        return jk("message", R(m), "type", "message_start");
+    }
+
+    bool start() {
+        if (!current.started)
+            current.started = st->write(message_start(false), "message_start");
+        return current.started;
+    }
+
+    static Str block_stop(const Cursor& cursor) {
+        return jk("index", cursor.idx, "type", "content_block_stop");
     }
 
     bool close_blk() {
-        return !blk || (blk.reset(), st->write(jk("index", idx++, "type", "content_block_stop"),
-                                               "content_block_stop"));
+        if (!current.blk)
+            return true;
+        if (!st->write(block_stop(current), "content_block_stop"))
+            return false;
+        current.blk.reset();
+        ++current.idx;
+        return true;
     }
 
     bool open_blk(K k, Sv b) {
-        return blk == k ||
-               (close_blk() && ((blk = k), st->write(jk("index", idx, "content_block", R(b), "type",
-                                                        "content_block_start"),
-                                                     "content_block_start")));
+        if (current.blk == k)
+            return true;
+        if (!close_blk() || !st->write(jk("index", current.idx, "content_block", R(b), "type",
+                                          "content_block_start"),
+                                       "content_block_start"))
+            return false;
+        current.blk = k;
+        return true;
     }
 
     bool delta(Sv d) const {
-        return st->write(jk("index", idx, "delta", R(d), "type", "content_block_delta"),
+        return st->write(jk("index", current.idx, "delta", R(d), "type", "content_block_delta"),
                          "content_block_delta");
     }
 
@@ -184,7 +211,7 @@ struct AnthropicOut {
     }
 
     bool accept(const ChatOutputEvent& d) {
-        if (sm && !d.text.empty() && !start())
+        if (sm && (!d.text.empty() || d.kind == K::tool_call) && !start())
             return false;
         if (d.kind == K::tool_call) {
             const auto cid = "call_" + id.substr(4) + '_' + tos(d.index);
@@ -234,9 +261,17 @@ struct AnthropicOut {
                  "model", model, "stop_reason", stop, "usage", R(usage(out))));
     }
 
-    void fail(const char* type, Sv msg) {
-        st->conn_->record_response(200, true);
-        end_msg(start(true) && close_blk() && st->write(ant_err(type, msg), "error"));
+    void fail(const char* type, Sv msg) const {
+        const auto body = ant_err(type, msg);
+        const EventStream::Event error{body, "error"};
+        constexpr EventStream::Event stop{R"({"type":"message_stop"})", "message_stop"};
+        const auto& committed = saved ? *saved : current;
+        if (!committed.started)
+            st->end_error({{message_start(true), "message_start"}, error, stop});
+        else if (committed.blk)
+            st->end_error({{block_stop(committed), "content_block_stop"}, error, stop});
+        else
+            st->end_error({error, stop});
     }
 };
 
@@ -294,7 +329,7 @@ struct TextResponse {
           ec(e == nullptr && r.echo ? &*r.echo : e),
           pf(r.anthropic || r.responses != nullptr ? Str{} : resp_prefix(r, tk->model_name(), cr)) {
         if (r.anthropic)
-            an.emplace(&cn, &s, r.stream, false, p.size(), 0, 0, tk->model_name());
+            an.emplace(&cn, &s, r.stream, p.size(), 0, tk->model_name());
         if (r.responses != nullptr)
             re = make_responses_output(cn, s, *r.responses, r);
         if (r.chat_output.enabled())
@@ -765,12 +800,10 @@ void append_score(Str& out, float v) {
 void completion_failure(EventStream& st, const std::exception& err, bool nat) {
     if (!st.started())
         throw;
-    st.conn_->record_response(200, true);
     std::cerr << (nat ? "/generate" : "Completion") << " failed: " << err.what() << '\n';
     constexpr auto* nb = R"({"error":{"message":"Native decoder failed",)"
                          R"("type":"server_error","code":500,"retryable":false}})";
-    if (st.write(nat ? nb : R"({"error":{"message":"Native decoder failed"}})"))
-        st.end();
+    st.end_error({{nat ? nb : R"({"error":{"message":"Native decoder failed"}})"}});
 }
 
 void check_generated_scores(const Dres& res) {
@@ -830,7 +863,16 @@ void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& 
     cb.is_cancelled = [&] { return rp.cancelled(); };
     cb.on_admitted = [&] { return rp.start(); };
     cb.on_stream_poll = [&] { return bg ? !rp.cancelled() : st.poll(); };
-    cb.on_wave_batch = wave_batch(st, r.stream && !bg);
+    if (r.stream && !bg)
+        cb.on_wave_batch = [&](int op) {
+            if (!st.wave(op))
+                return false;
+            if (rp.an)
+                rp.an->wave(op);
+            if (rp.re)
+                ro_wave(*rp.re, op);
+            return true;
+        };
     cb.buffer_decode_output = r.stream && !r.anthropic && rp.re == nullptr && !r.media &&
                               r.stop_text.empty() && svc.uses_mtp();
     if (r.options.generated_top_logprobs >= 0)

@@ -4,12 +4,17 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace sglang::serving_http {
 
 class ServiceControl;
 
 namespace detail {
+
+inline constexpr std::size_t kMaxHdr = 65536;
+
+bool wants_trailers(std::string_view headers);
 
 struct ParsedHttpReq {
     std::string method;

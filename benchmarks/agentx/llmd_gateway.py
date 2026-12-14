@@ -36,7 +36,7 @@ METRICS_OFFSET = HEALTH_OFFSET + 1
 MAX_PORT = 65535 - METRICS_OFFSET
 EPP = "llm-d-epp-1.1.0-loopback-trailers"
 ENVOY = "envoy-1.40.2"
-PROXY_CPUS = 2
+PROXY_CPUS = 4
 DEP8_PROXY_CPUS = 4
 CPU_ROOT = Path("/sys/devices/system/cpu")
 DRAIN_SECONDS = 30
@@ -137,7 +137,7 @@ def issue_certificates(runtime_dir: Path) -> None:
 
 def epp_command(host: Path, runtime: Path, port: int, ranks: int = RANKS) -> list[str]:
     epp_off, health_off, metrics_off = port_offsets(ranks)
-    body_limit = "2GiB" if ranks >= DEP8_RANKS else "512MiB"
+    body_limit = "2GiB" if ranks >= DEP8_RANKS else "1GiB"
     return [
         str(host / "bin" / EPP),
         f"--config-file={runtime}/epp.yaml",

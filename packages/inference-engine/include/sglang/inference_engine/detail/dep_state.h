@@ -133,6 +133,7 @@ struct DepRank {
 };
 struct DepWave {
     explicit DepWave(int n);
+    void reset(int n) noexcept;
     void add(int r, const DepJob& j, int ph, int end);
     std::array<std::array<SglangModelDepLanePlanV2, kMaxDepLanes>, kDepRanks> lanes;
     DepPlans plans{};
@@ -143,10 +144,10 @@ struct DepWave {
     int dec = 0;
 };
 struct DebtInput {
-    int debt;
-    int dec_lanes;
-    int pre_ranks;
-    int max_pre_rows;
+    int debt = 0;
+    int dec_lanes = 0;
+    int pre_ranks = 0;
+    int max_pre_rows = 0;
     int dp_ranks = 4;
     int max_decode_debt = -1;
 };
@@ -155,15 +156,23 @@ struct PrefillPressure {
     int heavy = 0;
     std::array<int, kDepRanks> rank_rows{};
     int rank_count = 0;
+    int max_waiting = 0;
     void add(const DepRank& rk);
     int quantile_rows(int dp_ranks) const noexcept;
 };
 struct PrefillCapArgs {
-    int dp_ranks;
-    int max_target_rows;
-    bool any_decode;
+    int dp_ranks = 0;
+    int max_target_rows = 0;
+    bool any_decode = false;
     PrefillPressure pressure;
     int mixed_prefill_cap = 0;
+    int prefill_interval = 0;
+    int prefill_flush_cap = 0;
+    int max_waiting = 0;
+};
+struct CadencePolicy {
+    int interval = 0;
+    int max_waiting = 0;
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
 void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt);
@@ -174,5 +183,6 @@ DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;
 std::pair<int, int> dep_planned_prefill_stats(const DepWave& w) noexcept;
 int dep_next_decode_debt(DebtInput d) noexcept;
 bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
-                             int& hold, int max_hold = -1) noexcept;
+                             int& hold, int max_hold = -1,
+                             CadencePolicy cadence = CadencePolicy()) noexcept;
 }

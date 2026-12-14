@@ -58,8 +58,8 @@ def _prefill_plugins() -> list[_Config]:
     ]
 
 
-def _picker(inventory: Path, ranks: int = _RANKS) -> _Config:
-    prefill_weight = 0.015625 if ranks >= _DEP8_RANKS else 0.03125
+def _picker(inventory: Path) -> _Config:
+    prefill_weight = 0.015625
     return {
         "apiVersion": "llm-d.ai/v1",
         "kind": "EndpointPickerConfig",
@@ -450,7 +450,7 @@ def write_configs(
     }
     for path, config in (
         (inventory, {"endpoints": endpoints}),
-        (runtime / "epp.yaml", _picker(inventory, ranks=ranks)),
+        (runtime / "epp.yaml", _picker(inventory)),
         (runtime / "envoy.yaml", envoy),
     ):
         with path.open("x", encoding="utf-8") as output:

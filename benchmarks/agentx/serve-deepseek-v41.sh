@@ -67,12 +67,16 @@ configure_topology() {
             ;;
         dep4)
             topology=dep4 tp_size=1 dp_size=4 ep_size=4 world_size=4
-            max_active=${AGENTX_MAX_ACTIVE:-256}
+            max_active=${AGENTX_MAX_ACTIVE:-320}
             dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-64}
             dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
             dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-32768}
-            default_devices=1,4,5,7
-            default_server_cpus=0-17,48-65
+            default_devices=0,1,2,3
+            default_server_cpus=0-31
+            topology_extra=(--lmcache-dram-gb "${AGENTX_LMCACHE_DRAM_GB:-256}"
+                --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}"
+                --dep-prefill-interval
+                "${SGLANG_DEP_PREFILL_INTERVAL:-${AGENTX_DEP_PREFILL_INTERVAL:-0}}")
             ;;
         dep8)
             topology=dep8 tp_size=1 dp_size=8 ep_size=8 world_size=8
@@ -83,7 +87,9 @@ configure_topology() {
             default_devices=0,1,2,3,4,5,6,7
             default_server_cpus=0-31,48-79
             topology_extra=(--lmcache-dram-gb "${AGENTX_LMCACHE_DRAM_GB:-512}"
-                --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}")
+                --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}"
+                --dep-prefill-interval
+                "${SGLANG_DEP_PREFILL_INTERVAL:-${AGENTX_DEP_PREFILL_INTERVAL:-0}}")
             if [[ ! ${AGENTX_ENGRAM_HOST_OFFLOAD:-} =~ ^(1|true|on)$ ]]; then
                 topology_extra+=(--no-engram-host-offload)
             fi
@@ -94,6 +100,10 @@ configure_topology() {
             exit 2
             ;;
     esac
+    append_topology_overrides
+}
+
+append_topology_overrides() {
     if [[ $topology != tep2 && -n ${AGENTX_DEP_MIXED_PREFILL_CAP:-} ]]; then
         topology_extra+=(--dep-mixed-prefill-cap "$AGENTX_DEP_MIXED_PREFILL_CAP")
     fi
@@ -102,6 +112,14 @@ configure_topology() {
     fi
     if [[ -n ${AGENTX_DEP_MAX_PREFILL_HOLD:-} ]]; then
         topology_extra+=(--dep-max-prefill-hold "$AGENTX_DEP_MAX_PREFILL_HOLD")
+    fi
+    local prefill_interval=${SGLANG_DEP_PREFILL_INTERVAL:-${AGENTX_DEP_PREFILL_INTERVAL:-}}
+    if [[ $topology != dep4 && $topology != dep8 && -n $prefill_interval ]]; then
+        topology_extra+=(--dep-prefill-interval "$prefill_interval")
+    fi
+    local prefill_flush_cap=${SGLANG_DEP_PREFILL_FLUSH_CAP:-${AGENTX_DEP_PREFILL_FLUSH_CAP:-}}
+    if [[ -n $prefill_flush_cap ]]; then
+        topology_extra+=(--dep-prefill-flush-cap "$prefill_flush_cap")
     fi
     if [[ $topology != dep8 && ${AGENTX_ENGRAM_HOST_OFFLOAD:-} =~ ^(0|false|off)$ ]]; then
         topology_extra+=(--no-engram-host-offload)
@@ -388,13 +406,15 @@ parse_native_args() {
                 shift
                 ;;
             --lmcache-dram-gb|--lmcache-io-threads|--dep-mixed-prefill-cap|\
-            --dep-max-decode-debt|--dep-max-prefill-hold)
+            --dep-max-decode-debt|--dep-max-prefill-hold|\
+            --dep-prefill-interval|--dep-prefill-flush-cap)
                 [[ $# -ge 2 ]] || usage
                 native_extra+=("$1" "$2")
                 shift 2
                 ;;
             --lmcache-dram-gb=*|--lmcache-io-threads=*|--dep-mixed-prefill-cap=*|\
-            --dep-max-decode-debt=*|--dep-max-prefill-hold=*)
+            --dep-max-decode-debt=*|--dep-max-prefill-hold=*|\
+            --dep-prefill-interval=*|--dep-prefill-flush-cap=*)
                 native_extra+=("$1")
                 shift
                 ;;

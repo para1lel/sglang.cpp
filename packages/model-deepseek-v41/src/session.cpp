@@ -329,15 +329,13 @@ struct Output {
 std::shared_ptr<SglangGpuCommGroupV2> make_group(const Runtime& rt) {
     SglangGpuCommGroupV2* ptr = nullptr;
     SglangErrorV1 e{};
-    const int32_t kind = rt.settings.tp_size > 1 ? SGLANG_GPU_COMM_TP : SGLANG_GPU_COMM_DEP;
-    if (rt.gpu.comm->create(rt.gpu_context, kind, rt.devices.data(), as<int32_t>(rt.devices.size()),
+    const i32 kind = rt.settings.tp_size > 1 ? SGLANG_GPU_COMM_TP : SGLANG_GPU_COMM_DEP;
+    if (rt.gpu.comm->create(rt.gpu_context, kind, rt.devices.data(), as<i32>(rt.devices.size()),
                             nullptr, &ptr, &e) != 0)
         throw std::runtime_error(e.message);
     return {ptr, [&rt](SglangGpuCommGroupV2* p) {
-                if (p != nullptr) {
-                    SglangErrorV1 err{};
+                if (SglangErrorV1 err{}; p != nullptr)
                     static_cast<void>(rt.gpu.comm->destroy(rt.gpu_context, p, &err));
-                }
             }};
 }
 Opts check_opts(const Runtime& rt, const SglangModelSessionOptionsV2& in) {
@@ -414,6 +412,16 @@ void push_token(Output& out, Request& r, i32 tok, SpanF lg) {
         out.scores.push_back(logprob(lg, tok, as<sz>(r.options.generated_top_logprobs)));
     out.finish = r.append(tok);
 }
+std::array<i32, 4> masked_history(const Request& r, i32 pos, std::array<i32, 4> h) {
+    if (!r.images.empty() && pos - 3 < as<i32>(r.prompt.size())) {
+        bool blk = false;
+        i32 q = pos;
+        for (auto& v : h)
+            blk = blk || q < 0 || (as<sz>(q) < r.prompt.size() && v == image_token_id),
+            v = blk ? padding_id : v, --q;
+    }
+    return h;
+}
 void append_lane_tokens(RankWave& w, const WaveLane& l, const DraftTokens* d) {
     const auto& p = *l.plan;
     const auto& r = *l.request;
@@ -422,16 +430,8 @@ void append_lane_tokens(RankWave& w, const WaveLane& l, const DraftTokens* d) {
     };
     for (auto pos = p.begin; pos < l.end; ++pos) {
         const i32 cur = tok(pos);
-        w.tokens.push_back(cur);
-        std::array h{cur, tok(pos - 1), tok(pos - 2), tok(pos - 3)};
-        if (!r.images.empty() && pos - 3 < as<i32>(r.prompt.size())) {
-            bool blk = false;
-            i32 q = pos;
-            for (auto& v : h)
-                blk = blk || q < 0 || (as<sz>(q) < r.prompt.size() && v == image_token_id),
-                v = blk ? padding_id : v, --q;
-        }
-        w.history.push_back(h);
+        w.tokens.push_back(cur), w.history.push_back(masked_history(
+                                     r, pos, {cur, tok(pos - 1), tok(pos - 2), tok(pos - 3)}));
     }
 }
 void score_prefill_prompt(TargetModel& model, i32 rank, const WaveLane& l) {
@@ -482,12 +482,10 @@ Output finish_prefill(Sampler& sampler, const WaveLane& l, SpanF lg, std::option
     for (const auto& s : r.prompt_scores)
         out.prompt_scores.push_back(&s->value);
     if (r.remaining() == 0 && r.labels.empty())
-        out.finish = kFLen;
-    else if (!r.labels.empty())
-        out.labels = label_logprobs(lg, r.labels), out.finish = kFLen;
-    else
-        push_token(out, r, sampled ? *sampled : sampler.sample(r, lg), lg);
-    return out;
+        return out.finish = kFLen, std::move(out);
+    if (!r.labels.empty())
+        return out.labels = label_logprobs(lg, r.labels), out.finish = kFLen, std::move(out);
+    return push_token(out, r, sampled ? *sampled : sampler.sample(r, lg), lg), std::move(out);
 }
 }
 struct SessionState {
@@ -501,8 +499,8 @@ struct SessionState {
         plan_cache();
     }
     void quiesce() {
-        SglangErrorV1 e{};
-        if (rt.gpu.control(rt.gpu_context, group.get(), SGLANG_GPU_CTRL_QUIESCE_GROUP, nullptr, 0,
+        if (SglangErrorV1 e{};
+            rt.gpu.control(rt.gpu_context, group.get(), SGLANG_GPU_CTRL_QUIESCE_GROUP, nullptr, 0,
                            nullptr, nullptr, nullptr, &e) != 0)
             throw std::runtime_error(e.message);
         model.quiesce_kv_transfer(), model.synchronize();
@@ -511,10 +509,9 @@ struct SessionState {
         model.prepare_decode_graphs(
             std::min(opts.max_target_rows, opts.max_lanes * (opts.mtp_steps + 1)),
             opts.cuda_graphs != 0, opts.mtp_steps != 0);
-        if (opts.cuda_graphs != 0)
-            for (auto* d : model.draft())
-                if (d != nullptr)
-                    d->prepare_graphs();
+        for (auto* d : model.draft())
+            if (opts.cuda_graphs != 0 && d != nullptr)
+                d->prepare_graphs();
         model.synchronize();
     }
     void plan_cache() {
@@ -522,11 +519,10 @@ struct SessionState {
         model.reserve_workspace(opts.max_target_rows), model.prepare_transport(), prep_graphs();
         const i32 req = opts.page_capacity;
         const double u = rt.settings.utilization;
+        const sz img_rows = as<sz>(opts.max_lanes) * ((3 * vision::max_image_rows) - 2);
         const sz margin = req == 0 ? (sz{128} << 20) : 0;
-        const sz ws = workspace_backing_bytes(
-            (as<sz>(opts.max_target_rows) +
-             (as<sz>(opts.max_lanes) * ((3 * vision::max_image_rows) - 2))) *
-            hidden_width * 2);
+        const sz ws =
+            workspace_backing_bytes((as<sz>(opts.max_target_rows) + img_rows) * hidden_width * 2);
         std::array<sz, kRanks> rank_pages{};
         sz safe = SGLANG_MODEL_DEP_MAX_PAGES_V2;
         for (int r = 0; r < world; ++r) {
@@ -537,9 +533,8 @@ struct SessionState {
             safe = std::min(rank_pages[r], safe);
         }
         if (safe == 0 || as<sz>(req) > safe)
-            throw std::invalid_argument("DeepSeek GPU memory budget allows " +
-                                        std::to_string(safe) + " DEP pages per rank, requested " +
-                                        std::to_string(req));
+            throw std::invalid_argument("DeepSeek DEP page budget exceeded: safe=" +
+                                        std::to_string(safe) + " req=" + std::to_string(req));
         opts.page_capacity = req == 0 ? as<i32>(safe) : req;
         for (;;) {
             if (opts.cuda_graphs != 0)
@@ -570,8 +565,7 @@ struct SessionState {
             const auto [cap, fb] = device_memory(rt.devices[r]);
             const sz c = ceiling_of(cap, u);
             const sz cache = model.index_page_bytes(r);
-            const sz used = cap - fb;
-            if (cache != as<sz>(opts.page_capacity) * kPage || used > c)
+            if (cache != as<sz>(opts.page_capacity) * kPage || cap - fb > c)
                 throw std::runtime_error("DeepSeek DEP page allocation exceeds the GPU budget");
             std::cerr << "DeepSeek-V4.1-Flash rank=" << r
                       << " phase=cache-plan requested_pages=" << req
@@ -579,8 +573,9 @@ struct SessionState {
                       << " page_bytes=" << kPage << " hbm_capacity_bytes=" << cap
                       << " hbm_budget_bytes=" << memory_budget(cap, u)
                       << " allocation_ceiling_bytes=" << c
-                      << " ceiling_residual_bytes=" << (c - used)
-                      << " fixed_bytes=" << (used - cache - ws) << " workspace_reserve_bytes=" << ws
+                      << " ceiling_residual_bytes=" << (c - (cap - fb))
+                      << " fixed_bytes=" << (cap - fb - cache - ws)
+                      << " workspace_reserve_bytes=" << ws
                       << " driver_headroom_bytes=" << (sz{2} << 30) << " cache_bytes=" << cache
                       << " hbm_free_bytes=" << fb << '\n';
         }
@@ -593,7 +588,7 @@ struct SessionState {
             if (l.lane < 0 || l.lane >= opts.max_lanes || occ[l.lane])
                 throw std::invalid_argument("Invalid, duplicate, or unadmitted DeepSeek wave lane");
             auto& slot = reqs[plan.rank][l.lane];
-            if (!slot.has_value())
+            if (!slot)
                 throw std::invalid_argument("Invalid, duplicate, or unadmitted DeepSeek wave lane");
             auto& entry = *slot;
             occ[l.lane] = true, check_lane(l, entry, opts);
@@ -608,26 +603,29 @@ struct SessionState {
                 else
                     a.end = l.begin + 1;
             }
-            total += a.end - l.begin;
-            if (total > opts.max_target_rows)
+            if (total += a.end - l.begin; total > opts.max_target_rows)
                 throw std::invalid_argument("DeepSeek target wave exceeds the rank row budget");
             w.lanes.push_back(a);
         }
+        if (!w.drafts.empty() &&
+            std::ranges::all_of(w.lanes, [](const auto& a) { return a.plan->phase == kDec; })) {
+            std::ranges::stable_partition(w.lanes, [](const auto& a) { return bool{a.proposal}; });
+            for (i32 row = 0; auto& a : w.lanes)
+                a.start_row = row, row += a.end - a.plan->begin;
+        }
     }
     static bool should_trim(const std::array<RankWave, kRanks>& waves, int dp) {
-        for (int r = 0; r < dp; ++r) {
+        return std::ranges::any_of(std::span(waves).first(as<sz>(dp)), [](const RankWave& w) {
             i32 rows = 0;
-            for (const auto& l : waves[r].lanes)
-                if (rows += l.end - l.plan->begin;
-                    (l.plan->phase == kPre && l.end > 512) || rows > 512)
-                    return true;
-        }
-        return false;
+            return std::ranges::any_of(w.lanes, [&](const WaveLane& l) {
+                rows += l.end - l.plan->begin;
+                return (l.plan->phase == kPre && l.end > 512) || rows > 512;
+            });
+        });
     }
     static bool is_full_verification(const RankWave& w) {
-        return std::ranges::all_of(w.lanes, [](const auto& l) {
-            return l.proposal.has_value() && l.end - l.plan->begin == kVer;
-        });
+        return std::ranges::all_of(
+            w.lanes, [](const auto& l) { return l.proposal && l.end - l.plan->begin == kVer; });
     }
     static i32 build_attention_rows(RankWave& w, bool allow_trim) {
         w.attention.clear(), w.images.clear();
@@ -648,11 +646,10 @@ struct SessionState {
                                      pre ? l.end : p.begin + 1, pre, allow_trim && up, caps);
             if (pre)
                 for (auto& img : l.request->images)
-                    if (const auto b = std::max(p.begin, img.offset),
-                        e = std::min(l.end, img.offset + img.input->rows);
-                        b < e)
+                    if (const auto b = std::max(p.begin, img.offset);
+                        b < std::min(l.end, img.offset + img.input->rows))
                         w.images.emplace_back(&img, b - img.offset, l.start_row + b - p.begin,
-                                              e - b);
+                                              std::min(l.end, img.offset + img.input->rows) - b);
             rows += l.end - p.begin;
         }
         return rows;
@@ -668,7 +665,7 @@ struct SessionState {
         return specs;
     }
     std::vector<TargetRankBatch> make_batches(bool attention_ready = false) {
-        const bool trim = attention_ready ? false : should_trim(waves, dp_ranks);
+        const bool trim = !attention_ready && should_trim(waves, dp_ranks);
         std::vector<TargetRankBatch> batches(as<sz>(dp_ranks));
         par_ranks(model.state_->pool.get(), dp_ranks, [&](int r) {
             auto& w = waves[r];
@@ -718,9 +715,8 @@ struct SessionState {
         DraftCommit ver{};
         if (l.verification) {
             const auto& res = results[*l.verification];
-            if (res.commit.next_token >= 0)
+            if (ver = res.commit; ver.next_token >= 0)
                 r.random = res.random;
-            ver = res.commit;
         } else if (r.options.temperature == 0) {
             ver = draft->verify(prop, lg, r.random);
         } else {
@@ -756,14 +752,12 @@ struct SessionState {
             std::optional<i32> sampled;
             if (l.ordinary) {
                 const auto& sm = w.samples[*l.ordinary];
-                if (const auto tok = samples[*l.ordinary]; tok == ordinary_sample_host) {
+                if (const auto tok = samples[*l.ordinary]; tok == ordinary_sample_host)
                     sampled = w.sampler.sample(*l.request,
                                                model.read_sample_logits({rank, sm.score_offset}));
-                } else {
-                    if (tok >= 0 && !sm.greedy)
-                        ++l.request->random.counter;
-                    sampled = tok;
-                }
+                else
+                    sampled = tok,
+                    l.request->random.counter += static_cast<uint64_t>(tok >= 0 && !sm.greedy);
             } else if (!l.verification) {
                 lg = scores.subspan(l.host_score_offset * kV, l.score_count * kV);
             }
@@ -774,48 +768,61 @@ struct SessionState {
         }
         return outs;
     }
-    bool has_images() const noexcept {
-        return std::ranges::any_of(reqs, [](const auto& rr) {
-            return std::ranges::any_of(rr, [](const auto& e) { return e && !e->images.empty(); });
-        });
-    }
-    sz prune_images() {
+    sz sync_images() {
+        if (std::ranges::none_of(reqs, [](const auto& rr) {
+                return std::ranges::any_of(rr,
+                                           [](const auto& e) { return e && !e->images.empty(); });
+            }))
+            return model.device_bytes();
+        model.synchronize();
         sz total = model.device_bytes();
         for (int r = 0; r < dp_ranks; ++r)
             for (auto& e : reqs[r])
-                if (e.has_value()) {
-                    auto& req = *e;
-                    for (auto& img : req.images) {
-                        if (req.committed >= img.offset + img.input->rows)
+                if (e.has_value())
+                    for (auto& rq = e.value(); auto& img : rq.images) {
+                        if (rq.committed >= img.offset + img.input->rows)
                             for (auto& emb : img.embeddings)
                                 emb = DeviceBuffer{};
                         for (const auto& emb : img.embeddings)
                             total += emb.size();
                     }
-                }
         return total;
     }
     bool try_device_handoff(std::span<DraftModel* const> drafts) {
         if (!model.state_->can_device_handoff())
             return false;
-        std::array<std::array<std::array<i32, 4>, lane_limit>, kRanks> abuf{};
-        std::array<std::span<const std::array<i32, 4>>, kRanks> asp{};
+        using HBuf = std::array<std::array<std::array<i32, 4>, lane_limit>, kRanks>;
+        HBuf abuf{};
+        HBuf hbuf{};
+        std::array<std::array<i32, lane_limit>, kRanks> tbuf{};
+        std::array<RankHandoff, kRanks> hsp{};
         for (int r = 0; r < dp_ranks; ++r) {
             const auto& w = waves[r];
             if (!w.images.empty())
                 return false;
-            for (sz i = 0; i < w.lanes.size(); ++i) {
-                const auto& l = w.lanes[i];
-                if (!l.proposal || *l.proposal != i || l.start_row != as<i32>(i * kVer) ||
-                    l.end - l.plan->begin != kVer || !l.request->images.empty())
+            sz dn = 0;
+            sz en = 0;
+            for (const auto& l : w.lanes) {
+                const i32 pos = l.plan->begin;
+                const auto& rq = *l.request;
+                const auto tok = [&](i32 d) { return rq.token_at(pos - d); };
+                if (l.plan->phase != kDec)
                     return false;
-                const i32 p = l.plan->begin;
-                const auto tok = [&](i32 d) { return l.request->token_at(p - d); };
-                abuf[r][i] = {tok(0), tok(1), tok(2), tok(3)};
+                if (l.proposal) {
+                    if (*l.proposal != dn || en != 0 || l.start_row != as<i32>(dn * kVer) ||
+                        l.end - pos != kVer || !rq.images.empty())
+                        return false;
+                    abuf[r][dn++] = {tok(0), tok(1), tok(2), tok(3)};
+                } else {
+                    if (l.end - pos != 1 || l.start_row != as<i32>((dn * kVer) + en))
+                        return false;
+                    tbuf[r][en] = tok(0),
+                    hbuf[r][en++] = masked_history(rq, pos, {tok(0), tok(1), tok(2), tok(3)});
+                }
             }
-            asp[r] = {abuf[r].data(), w.lanes.size()};
+            hsp[r] = {{abuf[r].data(), dn}, {tbuf[r].data(), en}, {hbuf[r].data(), en}};
         }
-        return model.state_->forward_from_draft(drafts, {asp.data(), as<sz>(dp_ranks)}), true;
+        return model.state_->forward_from_draft(drafts, {hsp.data(), as<sz>(dp_ranks)}), true;
     }
     std::array<std::vector<Output>, kRanks> finish_ranks(std::span<DraftModel* const> drafts) {
         const auto* const lp = model.state_->pool.get();
@@ -823,32 +830,38 @@ struct SessionState {
             if (auto& rk = *model.state_->ranks[r]; rk.scores_pending)
                 rk.stream.synchronize(), rk.scores_pending = false;
         };
-        const bool par_ok =
-            std::ranges::none_of(std::span(waves).first(as<sz>(dp_ranks)), [](const auto& w) {
-                return std::ranges::any_of(
-                    w.lanes, [](const auto& l) { return l.request->text_stop != nullptr; });
-            });
         std::array<std::vector<Output>, kRanks> results;
         const auto commit = [&](int r) {
             model.commit(r, {waves[r].ends.data(), results[r].size()},
                          {waves[r].ctxs.data(), results[r].size()});
         };
-        if (par_ok) {
+        if (std::ranges::any_of(std::span(waves).first(as<sz>(dp_ranks)), [](const RankWave& w) {
+                return std::ranges::any_of(
+                    w.lanes, [](const auto& l) { return l.request->text_stop != nullptr; });
+            })) {
+            par_ranks(lp, dp_ranks, sync);
+            for (int r = 0; r < dp_ranks; ++r)
+                results[r] = consume_rank(r, waves[r], drafts[r]);
+            par_ranks(lp, dp_ranks, commit);
+        } else {
             par_ranks(lp, dp_ranks, [&](int r) {
                 sync(r), results[r] = consume_rank(r, waves[r], drafts[r]), commit(r);
             });
-            return results;
         }
-        par_ranks(lp, dp_ranks, sync);
-        for (int r = 0; r < dp_ranks; ++r)
-            results[r] = consume_rank(r, waves[r], drafts[r]);
-        par_ranks(lp, dp_ranks, commit);
         return results;
     }
-    void collect_proposals(std::span<DraftModel* const> drafts) {
+    void collect_props(std::span<DraftModel* const> drafts) {
         auto props = DraftModel::finish_propose_wave(drafts);
         for (int r = 0; r < dp_ranks; ++r)
             waves[r].proposals = std::move(props[r]);
+    }
+    static void destroy_state(SessionState* st) {
+        try {
+            st->quiesce();
+        } catch (const std::exception& e) {
+            st->pools.quarantine(), std::cerr << "DeepSeek-V4.1-Flash: " << e.what() << '\n';
+        }
+        delete st;
     }
     Runtime& rt;
     int dp_ranks = 4, world = 4;
@@ -864,31 +877,21 @@ struct SessionState {
     std::atomic<bool> ok{true};
 };
 Session::Session(Runtime& rt, const SglangModelSessionOptionsV2& opts)
-    : state_(new SessionState(rt, opts),
-             [](SessionState* st) {
-                 try {
-                     st->quiesce();
-                 } catch (const std::exception& e) {
-                     st->pools.quarantine(),
-                         std::cerr << "DeepSeek-V4.1-Flash shutdown: " << e.what() << '\n';
-                 }
-                 delete st;
-             }),
+    : state_(new SessionState(rt, opts), &SessionState::destroy_state),
       kv_xfer_(state_->model.state_->kv_xfer) {
 }
 void Session::admit(i32 rank, i32 lane, const SglangModelRequestV2& req,
                     const SglangModelDepAdmitV2& dep) {
     auto& s = *state_;
-    if (rank < 0 || rank >= s.dp_ranks || lane < 0 || lane >= s.opts.max_lanes)
-        throw std::invalid_argument("Invalid DeepSeek rank or lane");
+    if (rank < 0 || rank >= s.dp_ranks || lane < 0 || lane >= s.opts.max_lanes ||
+        s.reqs[rank][lane])
+        throw std::invalid_argument("Invalid or in-use DeepSeek rank or lane");
     if (!s.ok.load())
         throw std::runtime_error("DeepSeek execution session failed");
-    if (s.reqs[rank][lane])
-        throw std::invalid_argument("DeepSeek lane is already in use");
     const auto sd = (req.flags & SGLANG_MODEL_REQ_FLAG_HAS_SEED) != 0U ? as<uint64_t>(req.seed)
                                                                        : s.seed + ++s.admissions;
     Request admitted(&s.rt, req, {dep.hit, dep.replay_begin}, sd);
-    admitted.images = request_images(&s.rt, req.media, admitted.prompt);
+    admitted.images = request_images(&s.rt, req.media, admitted.prompt),
     s.media[rank][lane] = {-1, {{-1, 0}, {-1, 0}}};
     if (dep.has_media_replay != 0) {
         if (admitted.images.empty() || dep.restore_slot >= SGLANG_MODEL_DEP_MEDIA_ROOTS_V2)
@@ -902,27 +905,27 @@ void Session::admit(i32 rank, i32 lane, const SglangModelRequestV2& req,
             s.model.restore_media_root({rank, lane, dep.restore_slot, dep.replay_begin, dep.hit});
         s.media[rank][lane] = {dep.restore_slot, {dep.captures[0], dep.captures[1]}};
     }
-    const auto drafts = s.model.draft();
     for (int r = 0; r < s.world; ++r)
-        if ((s.rt.settings.tp_size > 1 || r == rank) && drafts[r] != nullptr)
-            drafts[r]->reset(lane);
+        if (auto* d = s.model.draft()[r]; (s.rt.settings.tp_size > 1 || r == rank) && d != nullptr)
+            d->reset(lane);
     s.reqs[rank][lane].emplace(std::move(admitted));
 }
 void Session::cancel(i32 rank, i32 lane) {
     auto& s = *state_;
     if (rank < 0 || rank >= s.dp_ranks || lane < 0 || lane >= s.opts.max_lanes)
         throw std::invalid_argument("Invalid DeepSeek rank or lane");
-    auto& entry = s.reqs[rank][lane];
-    sz img_b = 0;
-    if (entry && s.ok.load()) {
-        if (!entry->images.empty())
-            s.model.synchronize();
-        for (const auto& img : entry->images)
-            for (const auto& emb : img.embeddings)
-                img_b += emb.size();
+    if (auto& entry = s.reqs[rank][lane]; entry) {
+        if (s.ok.load()) {
+            sz img_b = 0;
+            if (!entry->images.empty())
+                s.model.synchronize();
+            for (const auto& img : entry->images)
+                for (const auto& emb : img.embeddings)
+                    img_b += emb.size();
+            s.bytes.fetch_sub(img_b);
+        }
+        entry.reset();
     }
-    if (entry.reset(); img_b != 0)
-        s.bytes.fetch_sub(img_b);
 }
 int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2> plans,
                      SglangModelStepSinkV2 sink, void* ctx, SglangErrorV1* error) {
@@ -942,8 +945,8 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
     });
     const auto aw = std::span(s.waves).first(as<sz>(s.dp_ranks));
     const bool propose = std::ranges::any_of(aw, [](const auto& w) { return !w.drafts.empty(); });
-    const bool has_rows = std::ranges::any_of(aw, [](const auto& w) { return !w.lanes.empty(); });
-    const bool graphs = s.opts.cuda_graphs != 0 && has_rows;
+    const bool graphs = s.opts.cuda_graphs != 0 &&
+                        std::ranges::any_of(aw, [](const auto& w) { return !w.lanes.empty(); });
     try {
         const DevicePoolScope scope(s.pools);
         bool dev_handoff = false;
@@ -951,27 +954,24 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
             DraftModel::launch_propose_wave(drafts, {dreqs.data(), as<sz>(s.world)}, graphs);
             s.model.prepare_attention(s.make_attention_specs(), graphs);
             if (dev_handoff = s.try_device_handoff(drafts); !dev_handoff)
-                s.collect_proposals(drafts);
+                s.collect_props(drafts), s.model.forward(s.make_batches(true), graphs);
+        } else {
+            s.model.forward(s.make_batches(false), graphs);
         }
-        if (!dev_handoff)
-            s.model.forward(s.make_batches(propose), graphs);
         par_ranks(lp, s.dp_ranks,
                   [&](int r) { s.launch_scores(r, s.waves[r], drafts[r], graphs); });
         if (dev_handoff)
-            s.collect_proposals(drafts);
+            s.collect_props(drafts);
         auto results = s.finish_ranks(drafts);
-        if (s.has_images())
-            s.model.synchronize(), s.bytes.store(s.prune_images());
-        else
-            s.bytes.store(s.model.device_bytes());
+        s.bytes.store(s.sync_images());
         for (int r = 0; r < s.dp_ranks; ++r)
             for (sz i = 0; i < s.waves[r].lanes.size(); ++i) {
-                const auto& l = s.waves[r].lanes[i];
                 auto& out = results[r][i];
-                if (out.finish != kFNone && l.request->claim_completion != nullptr &&
+                if (const auto& l = s.waves[r].lanes[i];
+                    out.finish != kFNone && l.request->claim_completion != nullptr &&
                     l.request->claim_completion(l.request->callbacks) == 0)
                     out.finish = kFCancel;
-                if (emit(l, out, r, sink, ctx) != 0)
+                if (emit(s.waves[r].lanes[i], out, r, sink, ctx) != 0)
                     throw std::runtime_error("DeepSeek wave consumer failed");
             }
         return SGLANG_MODEL_V2_OK;

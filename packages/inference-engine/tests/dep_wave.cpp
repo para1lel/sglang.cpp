@@ -316,6 +316,7 @@ void check_bypasses(const detail::DepRank& rank, const detail::DepWave& wave,
 }
 void saturated_predecessors(std::initializer_list<Blocker> jobs, int short_by) {
     Planner p(1536);
+    p.opt.mixed_prefill_cap = 4096;
     auto& rank = p.ranks[0];
     int waves = 0;
     for (const auto& job : jobs) {
@@ -487,9 +488,9 @@ void mixed_pressure(PressureCase input, Location caller = Location::current()) {
            "Mixed wave ignored decode debt", caller);
     debt = 0;
     for (int i = 0; i < input.holds; ++i)
-        expect(detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold),
+        expect(detail::dep_decide_skip_prefill(4, 56, pressure, debt, hold),
                "Light ranks defeated initial decode hold", caller);
-    expect(!detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold),
+    expect(!detail::dep_decide_skip_prefill(4, 56, pressure, debt, hold),
            "Ready prefill held too long", caller);
 }
 void pressure_boundaries() {
@@ -499,10 +500,10 @@ void pressure_boundaries() {
     mixed_pressure({{30000, 2049, 0, 0}, 2, 3072, 1, 0});
     mixed_pressure({{30000, 1, 1, 0}, 1, 3072, 1, 1});
     mixed_pressure({{30000, 30000, 1, 0}, 2, 3072, 1, 0});
-    mixed_pressure({{30000, 30000, 30000, 0}, 3, 4096, 1, 0});
+    mixed_pressure({{30000, 30000, 30000, 0}, 3, 6144, 1, 0});
     mixed_pressure({{30000, 1, 1, 30000}, 2, 3072, 1, 0});
-    mixed_pressure({{30000, 30000, 1, 30000}, 3, 4096, 1, 0});
-    mixed_pressure({{30000, 30000, 30000, 30000}, 4, 4096, 1, 0});
+    mixed_pressure({{30000, 30000, 1, 30000}, 3, 6144, 1, 0});
+    mixed_pressure({{30000, 30000, 30000, 30000}, 4, 6144, 1, 0});
     mixed_pressure({{30000, 2048, 2048, 0}, 1, 3072, 1, 1});
     mixed_pressure({{30000, 2049, 2049, 0}, 3, 4096, 1, 0});
     mixed_pressure({{1024, 1, 1, 0}, 0, 3072, 0, 1});
@@ -546,7 +547,7 @@ void pacing_transitions() {
              Tier{55, 1, 3},
              Tier{56, 3, 4},
              Tier{75, 3, 4},
-             Tier{76, 4, 6},
+             Tier{76, 4, 5},
          }) {
         expect(detail::dep_next_decode_debt({0, t.decodes, 4, 1024}) == t.small,
                "Wrong decode tier at 1024 rows");
@@ -561,12 +562,12 @@ void pacing_transitions() {
         debt = detail::dep_next_decode_debt({debt, 20, 0, 0});
         expect(debt == remaining, "Decode-only wave did not repay one debt");
     }
-    two_heavy_ranks({36, 3, 1});
-    two_heavy_ranks({56, 4, 2});
-    two_heavy_ranks({76, 6, 3});
-    expect(detail::dep_decide_skip_prefill(4, 36, {1, 1}, debt, hold), "Missing initial hold");
-    expect(detail::dep_decide_skip_prefill(4, 56, {1, 1}, debt, hold), "Missing increased hold");
-    expect(!detail::dep_decide_skip_prefill(4, 36, {2, 1}, debt, hold) && hold == 0,
+    two_heavy_ranks({56, 4, 1});
+    two_heavy_ranks({76, 5, 2});
+    two_heavy_ranks({96, 5, 3});
+    expect(detail::dep_decide_skip_prefill(4, 56, {1, 1}, debt, hold), "Missing initial hold");
+    expect(detail::dep_decide_skip_prefill(4, 76, {1, 1}, debt, hold), "Missing increased hold");
+    expect(!detail::dep_decide_skip_prefill(4, 56, {2, 1}, debt, hold) && hold == 0,
            "Lower tier did not release held work");
     debt = 4;
     hold = 2;
@@ -631,35 +632,35 @@ void blocked_decode_with_prefill() {
 }
 void empty_wakeups() {
     for (const auto& [debt, hold] : {std::pair{2, 0}, std::pair{0, 2}}) {
-        Planner p(37);
+        Planner p(57);
         auto& rank = p.ranks[0];
-        for (int i = 0; i < 36; ++i)
+        for (int i = 0; i < 56; ++i)
             fill_output(p.decode(0, i));
         p.debt = debt;
         p.hold = hold;
         for (int attempt = 0; attempt < 3; ++attempt) {
             if (attempt == 1)
-                p.decode(0, 36, true);
+                p.decode(0, 56, true);
             detail::DepWave w(4);
             p.plan(w);
             expect(w.width == 0 && p.debt == debt && p.hold == hold,
                    "Output backpressure consumed pacing without a submitted wave");
         }
-        for (int i = 0; i < 36; ++i) {
+        for (int i = 0; i < 56; ++i) {
             auto& job = *rank.lanes[i];
             job.pending.pop_front();
             job.pending_count.store(1);
         }
-        Planner::release(rank, 36);
+        Planner::release(rank, 56);
         p.attach(p.ranks[1], {0, 4096});
         detail::DepWave resumed(4);
         p.plan(resumed);
-        expect(resumed.dec == 36 && resumed.pre == 0 && resumed.lanes[0][0].lane == 0,
+        expect(resumed.dec == 56 && resumed.pre == 0 && resumed.lanes[0][0].lane == 0,
                "Empty wakeups changed priority or released held work");
         expect(debt > 0 ? p.debt == 1 && p.hold == 0 : p.debt == 0 && p.hold == 3,
                "Resuming did not charge exactly one real decode wave");
         p.commit(resumed);
-        for (int i = 0; i < 36; ++i)
+        for (int i = 0; i < 56; ++i)
             Planner::release(rank, i);
         Planner::release(p.ranks[1], 0);
         detail::DepWave empty(4);
@@ -969,11 +970,12 @@ int main() {
                  DecodeTier{15, 0, 0},
                  DecodeTier{16, 0, 1},
                  DecodeTier{35, 0, 1},
-                 DecodeTier{36, 3, 3},
-                 DecodeTier{55, 3, 3},
-                 DecodeTier{56, 5, 4},
-                 DecodeTier{75, 5, 4},
-                 DecodeTier{76, 6, 6},
+                 DecodeTier{36, 0, 3},
+                 DecodeTier{55, 0, 3},
+                 DecodeTier{56, 3, 4},
+                 DecodeTier{75, 3, 4},
+                 DecodeTier{76, 5, 5},
+                 DecodeTier{96, 6, 5},
              })
             partially_blocked(tier);
         blocked_decode_with_prefill();

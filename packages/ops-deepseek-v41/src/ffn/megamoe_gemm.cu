@@ -70,16 +70,48 @@ using Routed2Sm = RoutedGemmConfig<cute::Shape<cute::_256, cute::_128, cute::_12
                                    cute::Shape<cute::_2, cute::_1, cute::_1>,
                                    cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmMxf8f6f4Sm100,
                                    cutlass::epilogue::PtrArrayTmaWarpSpecialized2Sm>;
+using Shared1Sm64 = SharedGemmConfig<cute::Shape<cute::_128, cute::_64, cute::_128>,
+                                     cute::Shape<cute::_1, cute::_1, cute::_1>,
+                                     cutlass::gemm::KernelTmaWarpSpecialized1SmMxf8f6f4Sm100,
+                                     cutlass::epilogue::TmaWarpSpecialized1Sm>;
 using Shared1Sm = SharedGemmConfig<cute::Shape<cute::_128, cute::_128, cute::_128>,
                                    cute::Shape<cute::_1, cute::_1, cute::_1>,
                                    cutlass::gemm::KernelTmaWarpSpecialized1SmMxf8f6f4Sm100,
                                    cutlass::epilogue::TmaWarpSpecialized1Sm>;
+using Shared2Sm128 = SharedGemmConfig<cute::Shape<cute::_256, cute::_128, cute::_128>,
+                                      cute::Shape<cute::_2, cute::_1, cute::_1>,
+                                      cutlass::gemm::KernelTmaWarpSpecialized2SmMxf8f6f4Sm100,
+                                      cutlass::epilogue::TmaWarpSpecialized2Sm>;
 using Shared2Sm = SharedGemmConfig<cute::Shape<cute::_256, cute::_256, cute::_128>,
                                    cute::Shape<cute::_2, cute::_1, cute::_1>,
                                    cutlass::gemm::KernelTmaWarpSpecialized2SmMxf8f6f4Sm100,
                                    cutlass::epilogue::TmaWarpSpecialized2Sm>;
 void hash_mix(size_t& h, size_t v) noexcept {
     h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
+bool routed_prefer_2sm128(const RoutedGemmOp& op) noexcept {
+    if (op.use_2sm != 0)
+        return true;
+    if (op.max_n <= 0)
+        return false;
+    const int ge = op.global_experts > 0 ? op.global_experts : op.experts;
+    if (ge <= 0)
+        return false;
+    int tk = op.top_k;
+    if (tk <= 0)
+        tk = ge <= 128 ? 3 : 6;
+    const int64_t avg_x16 = (static_cast<int64_t>(op.max_n) * tk * 16) / static_cast<int64_t>(ge);
+    return avg_x16 > 576;
+}
+int pick_shared_mode(const SharedGemmOp& op) noexcept {
+    if (op.k >= 4096) {
+        if (op.rows <= 128)
+            return 0;
+        if (op.rows <= 512 || (op.n <= 2304 && op.rows <= 1024))
+            return 2;
+        return 3;
+    }
+    return op.rows <= 384 ? 1 : 3;
 }
 struct RoutedKey {
     const void* weight;
@@ -246,7 +278,9 @@ Config::Gemm* get_shared(
 struct SglangOpsDeepSeekGemmCacheV1 {
     std::unordered_map<RoutedKey, std::unique_ptr<RoutedSmall::Gemm>, RoutedKeyHash> routed1;
     std::unordered_map<RoutedKey, std::unique_ptr<Routed2Sm::Gemm>, RoutedKeyHash> routed2;
+    std::unordered_map<SharedKey, std::unique_ptr<Shared1Sm64::Gemm>, SharedKeyHash> shared0;
     std::unordered_map<SharedKey, std::unique_ptr<Shared1Sm::Gemm>, SharedKeyHash> shared1;
+    std::unordered_map<SharedKey, std::unique_ptr<Shared2Sm128::Gemm>, SharedKeyHash> shared2m;
     std::unordered_map<SharedKey, std::unique_ptr<Shared2Sm::Gemm>, SharedKeyHash> shared2;
 };
 namespace sglang::ops_deepseek_v41 {
@@ -280,7 +314,9 @@ int32_t prepare_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const R
             return get_routed<Routed2Sm, 2>(cache->routed2, *op, err) != nullptr ? 0 : -1;
         if (routed_small_n_eligible(*op) && prepare_routed_small_n(*op, err) != 0)
             return -1;
-        return get_routed<RoutedSmall, 2>(cache->routed1, *op, err) != nullptr ? 0 : -1;
+        if (get_routed<RoutedSmall, 2>(cache->routed1, *op, err) == nullptr)
+            return -1;
+        return get_routed<Routed2Sm, 2>(cache->routed2, *op, err) != nullptr ? 0 : -1;
     } catch (...) {
         return set_err(err, "MegaMoE routed GEMM prepare failed");
     }
@@ -295,7 +331,7 @@ int32_t launch_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const Ro
 #ifdef __NVCC__
     try {
         cutlass::Status st = cutlass::Status::kSuccess;
-        if (op->use_2sm != 0) {
+        if (routed_prefer_2sm128(*op)) {
             auto* g = get_routed<Routed2Sm, 2>(cache->routed2, *op, err);
             if (g == nullptr)
                 return -1;
@@ -326,8 +362,13 @@ int32_t prepare_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const Sha
     if (op->rows <= 0)
         return 0;
     try {
-        if (op->rows <= 256)
+        const int mode = pick_shared_mode(*op);
+        if (mode == 0)
+            return get_shared<Shared1Sm64, 1>(cache->shared0, *op, err) != nullptr ? 0 : -1;
+        if (mode == 1)
             return get_shared<Shared1Sm, 1>(cache->shared1, *op, err) != nullptr ? 0 : -1;
+        if (mode == 2)
+            return get_shared<Shared2Sm128, 2>(cache->shared2m, *op, err) != nullptr ? 0 : -1;
         return get_shared<Shared2Sm, 2>(cache->shared2, *op, err) != nullptr ? 0 : -1;
     } catch (...) {
         return set_err(err, "MegaMoE shared GEMM prepare failed");
@@ -341,8 +382,19 @@ int32_t launch_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const Shar
         return 0;
     try {
         cutlass::Status st = cutlass::Status::kSuccess;
-        if (op->rows <= 256) {
+        const int mode = pick_shared_mode(*op);
+        if (mode == 0) {
+            auto* g = get_shared<Shared1Sm64, 1>(cache->shared0, *op, err);
+            if (g == nullptr)
+                return -1;
+            st = g->run(stream, nullptr, true);
+        } else if (mode == 1) {
             auto* g = get_shared<Shared1Sm, 1>(cache->shared1, *op, err);
+            if (g == nullptr)
+                return -1;
+            st = g->run(stream, nullptr, true);
+        } else if (mode == 2) {
+            auto* g = get_shared<Shared2Sm128, 2>(cache->shared2m, *op, err);
             if (g == nullptr)
                 return -1;
             st = g->run(stream, nullptr, true);

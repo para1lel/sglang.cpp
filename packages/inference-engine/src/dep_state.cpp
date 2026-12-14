@@ -15,10 +15,14 @@ using Lock = std::scoped_lock<std::mutex>;
 constexpr int kBasePrefillRows = 2048;
 constexpr int kBypassDebtLimit = 65536;
 constexpr int kDep8BypassDebtLimit = 524288;
-constexpr int kDep8MaxMixedCap = 6144;
-constexpr int kDep8DefaultMaxDebt = 5;
+constexpr int kDepMaxMixedCap = 6144;
+constexpr int kDepDefaultMaxDebt = 5;
 constexpr int kSingleRankHeavyRows = 8192;
 constexpr int kSingleRankMinDecodes = 8;
+constexpr int kDefaultPrefillFlushCap = 16384;
+constexpr int kAsymmetricFlushCap = 8192;
+constexpr int kHeavyFlushRows = 6144;
+constexpr int kLightFlushRows = 1024;
 }
 int dep_pages_for(int tok) noexcept {
     return (tok + kDepPageToks - 1) / kDepPageToks;
@@ -277,6 +281,16 @@ DepWave::DepWave(int n) : rank_count(n) {
     for (int r = 0; r < n; ++r)
         plans[r] = {r, lanes[r].data(), 0};
 }
+void DepWave::reset(int n) noexcept {
+    rank_count = n;
+    width = 0;
+    pre = 0;
+    dec = 0;
+    for (int r = 0; r < n; ++r) {
+        plans[r] = {r, lanes[r].data(), 0};
+        rows[r] = 0;
+    }
+}
 void DepWave::add(int r, const DepJob& j, int ph, int end) {
     const auto& pg = j.lease.pages;
     lanes[r][plans[r].lane_count++] = SglangModelDepLanePlanV2{
@@ -367,6 +381,47 @@ void plan_prefill_impl(const DepRank& rk, int r, DepWave& w, int pre_cap, Prefil
     if (oldest != nullptr && w.rows[r] < pre_cap)
         w.add(r, *oldest, SGLANG_MODEL_DEP_PHASE_PREFILL, oldest->pos + pre_cap - w.rows[r]);
 }
+bool is_asymmetric_flush(const PrefillCapArgs& args) noexcept {
+    const bool wait_urgent =
+        args.max_waiting > 0 && args.pressure.max_waiting >= std::max(1, args.max_waiting - 4);
+    if (!args.any_decode || wait_urgent || args.pressure.rank_count < args.dp_ranks)
+        return false;
+    int heavy_flush = 0;
+    int light_flush = 0;
+    const int n = std::min(args.dp_ranks, kDepRanks);
+    for (int r = 0; r < n; ++r) {
+        const int rows = args.pressure.rank_rows[static_cast<std::size_t>(r)];
+        heavy_flush += static_cast<int>(rows > kHeavyFlushRows);
+        light_flush += static_cast<int>(rows < kLightFlushRows);
+    }
+    return heavy_flush > 0 && heavy_flush * 2 < args.dp_ranks && light_flush > 0;
+}
+struct PacingState {
+    int debt = 0;
+    int hold = 0;
+};
+void finish_wave_pacing(std::span<const DepRank> ranks, const DepWave& w, const DepOptions& opt,
+                        PacingState& pacing) noexcept {
+    if (w.dec == 0) {
+        if (w.width == 0 && (pacing.debt != 0 || pacing.hold != 0) &&
+            std::ranges::any_of(ranks, has_decoder))
+            return;
+        pacing.debt = 0;
+        pacing.hold = 0;
+        return;
+    }
+    if (w.rank_count <= 1)
+        return;
+    if (opt.prefill_interval > 0) {
+        pacing.debt = 0;
+        if (w.pre > 0)
+            pacing.hold = 0;
+        return;
+    }
+    const auto [count, maximum] = dep_planned_prefill_stats(w);
+    pacing.debt = dep_next_decode_debt(
+        {pacing.debt, w.dec, count, maximum, w.rank_count, opt.max_decode_debt});
+}
 }
 void PrefillPressure::add(const DepRank& rk) {
     int rows = 0;
@@ -379,6 +434,8 @@ void PrefillPressure::add(const DepRank& rk) {
         rank_rows[static_cast<std::size_t>(rank_count++)] = rows;
     ready += static_cast<int>(rows > 0);
     heavy += static_cast<int>(rows > kBasePrefillRows);
+    const int waiting = static_cast<int>(rk.q.size()) + rk.staging_count();
+    max_waiting = std::max(max_waiting, waiting);
 }
 int PrefillPressure::quantile_rows(int dp_ranks) const noexcept {
     if (dp_ranks <= 0 || rank_count < dp_ranks)
@@ -390,18 +447,22 @@ int PrefillPressure::quantile_rows(int dp_ranks) const noexcept {
 }
 int dep_prefill_cap(PrefillCapArgs args) noexcept {
     int cap = kBasePrefillRows;
-    if (!args.any_decode)
+    if (args.prefill_interval > 0 && args.dp_ranks > 1) {
+        cap = args.prefill_flush_cap > 0 ? args.prefill_flush_cap : kDefaultPrefillFlushCap;
+        if (is_asymmetric_flush(args))
+            cap = std::min(cap, kAsymmetricFlushCap);
+    } else if (!args.any_decode) {
         cap = 8192;
-    else if (args.mixed_prefill_cap > 0)
+    } else if (args.mixed_prefill_cap > 0) {
         cap = args.mixed_prefill_cap;
-    else if (args.dp_ranks > 1) {
+    } else if (args.dp_ranks > 1) {
         if (args.pressure.ready * 2 >= args.dp_ranks)
             cap = args.pressure.heavy * 4 >= 3 * args.dp_ranks ? 4096 : 3072;
-        if (args.dp_ranks > 4) {
+        if (args.dp_ranks >= 4) {
             const int q = args.pressure.quantile_rows(args.dp_ranks);
             if (q > kBasePrefillRows) {
                 const int rounded = ((q + 511) / 512) * 512;
-                cap = std::max(cap, std::min(rounded, kDep8MaxMixedCap));
+                cap = std::max(cap, std::min(rounded, kDepMaxMixedCap));
             }
         }
     }
@@ -483,20 +544,36 @@ int dep_next_decode_debt(DebtInput d) noexcept {
         next = big ? 4 : 3;
     else if (d.dec_lanes >= 9 * ranks)
         next = big ? 3 : 1;
-    if (d.dp_ranks > 4)
-        next = std::min(next, big ? kDep8DefaultMaxDebt : 4);
+    if (d.dp_ranks >= 4)
+        next = std::min(next, big ? kDepDefaultMaxDebt : 4);
     return d.max_decode_debt >= 0 ? std::min(next, d.max_decode_debt) : next;
 }
 bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
-                             int& hold, int max_hold) noexcept {
+                             int& hold, int max_hold, CadencePolicy cadence) noexcept {
     if (dp_ranks <= 1 || dec_lanes == 0)
         return debt = 0, hold = 0, false;
+    if (cadence.interval > 0) {
+        debt = 0;
+        if (pressure.ready <= 0) {
+            hold = std::min(hold + 1, cadence.interval);
+            return true;
+        }
+        const bool wait_urgent =
+            cadence.max_waiting > 0 && pressure.max_waiting >= std::max(1, cadence.max_waiting - 4);
+        if (wait_urgent || dec_lanes < dp_ranks * 2 || hold >= cadence.interval) {
+            hold = 0;
+            return false;
+        }
+        ++hold;
+        return true;
+    }
     if (debt > 0)
         return hold = 0, true;
-    if (pressure.ready <= 0 || pressure.heavy * 2 >= dp_ranks || dec_lanes < 9 * dp_ranks)
+    const int hold_base = dp_ranks == 4 ? 14 : 9;
+    if (pressure.ready <= 0 || pressure.heavy * 2 >= dp_ranks || dec_lanes < hold_base * dp_ranks)
         return hold = 0, false;
-    const int tier =
-        static_cast<int>(dec_lanes >= 14 * dp_ranks) + static_cast<int>(dec_lanes >= 19 * dp_ranks);
+    const int tier = static_cast<int>(dec_lanes >= (hold_base + 5) * dp_ranks) +
+                     static_cast<int>(dec_lanes >= (hold_base + 10) * dp_ranks);
     static constexpr std::array<int, 3> kLim1{3, 5, 6};
     static constexpr std::array<int, 3> kLim2{1, 2, 3};
     int lim = (pressure.ready * 2 >= dp_ranks ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
@@ -509,14 +586,19 @@ void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& o
                        int& decode_debt, int& pre_hold) {
     const bool any_decode = w.dec != 0;
     PrefillPressure pressure;
-    if (any_decode && w.rank_count > 1 && decode_debt == 0)
+    if (any_decode && w.rank_count > 1 && (decode_debt == 0 || opt.prefill_interval > 0))
         for (const auto& rk : ranks)
             pressure.add(rk);
     const bool single_heavy_mode =
         any_decode && w.rank_count == 1 && opt.single_rank_heavy_debt > 0;
     if (single_heavy_mode) {
-        const int cap = dep_prefill_cap(
-            {w.rank_count, opt.max_target_rows, any_decode, pressure, opt.mixed_prefill_cap});
+        const int cap = dep_prefill_cap({
+            w.rank_count,
+            opt.max_target_rows,
+            any_decode,
+            pressure,
+            opt.mixed_prefill_cap,
+        });
         plan_prefill_impl(ranks[0], 0, w, cap, {any_decode, decode_debt > 0});
         pre_hold = 0;
         if (planned_heavy_single_rank(ranks[0], w) && w.dec >= kSingleRankMinDecodes)
@@ -524,23 +606,25 @@ void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& o
         else if (decode_debt > 0)
             --decode_debt;
     } else if (!any_decode || !dep_decide_skip_prefill(w.rank_count, w.dec, pressure, decode_debt,
-                                                       pre_hold, opt.max_prefill_hold)) {
-        const int cap = dep_prefill_cap(
-            {w.rank_count, opt.max_target_rows, any_decode, pressure, opt.mixed_prefill_cap});
+                                                       pre_hold, opt.max_prefill_hold,
+                                                       {opt.prefill_interval, opt.max_waiting})) {
+        const int cap = dep_prefill_cap({
+            w.rank_count,
+            opt.max_target_rows,
+            any_decode,
+            pressure,
+            opt.mixed_prefill_cap,
+            opt.prefill_interval,
+            opt.prefill_flush_cap,
+            opt.max_waiting,
+        });
         for (int r = 0; r < w.rank_count; ++r)
             dep_plan_prefill(ranks[r], r, w, cap, any_decode);
     }
-    if (!any_decode) {
-        if (w.width == 0 && (decode_debt != 0 || pre_hold != 0) &&
-            std::ranges::any_of(ranks, has_decoder))
-            return;
-        decode_debt = 0;
-        pre_hold = 0;
-    } else if (w.rank_count > 1) {
-        const auto [count, maximum] = dep_planned_prefill_stats(w);
-        decode_debt = dep_next_decode_debt(
-            {decode_debt, w.dec, count, maximum, w.rank_count, opt.max_decode_debt});
-    }
+    PacingState pacing{decode_debt, pre_hold};
+    finish_wave_pacing(ranks, w, opt, pacing);
+    decode_debt = pacing.debt;
+    pre_hold = pacing.hold;
     if (w.width != 0)
         for (auto& rk : ranks)
             rk.next = (rk.next + 1) % opt.max_lanes;

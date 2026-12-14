@@ -1,3 +1,4 @@
+#include "sglang/model_deepseek_v41/attention.h"
 #include "sglang/model_deepseek_v41/core.h"
 #include "sglang/model_deepseek_v41/detail/engram_host.h"
 #include "sglang/model_deepseek_v41/detail/target_cleanup.h"
@@ -55,6 +56,8 @@ struct RankScratch {
     DeviceBuffer token_map, projection_packed, projected;
     std::array<DeviceBuffer, 2> gathered;
     std::array<LayerWeights, engram_layers.size()> layers;
+    std::array<WideAttentionWeights, engram_layers.size()> wide_w{};
+    std::optional<WideAttentionProjection> wide_proj;
     std::optional<Prefetch> prefetch;
 };
 struct GatherTile {
@@ -185,6 +188,14 @@ void allocate_scratch(RankScratch& s, ScratchSpec spec, const std::vector<u32>& 
     res(s.projected, tile * kPrW * 2);
     const DeviceGuard guard(spec.dev);
     ck(cudaMemcpy(s.token_map.data(), map.data(), s.token_map.size(), cudaMemcpyHostToDevice));
+    s.wide_proj.emplace(WideProjectionConfig{spec.dev, 1});
+    if (s.wide_proj->supported()) {
+        for (sz l = 0; l < engram_layers.size(); ++l)
+            s.wide_w[l].query_b = s.layers[l].projection;
+        s.wide_proj->reserve_compact({spec.tile_rows, kInW, 0});
+        s.wide_proj->prepare(s.wide_w, nullptr);
+        ck(cudaStreamSynchronize(nullptr));
+    }
     if (spec.host) {
         ck(cudaStreamSynchronize(nullptr));
         res(s.gathered[1], tile * kInW * 2);
@@ -200,21 +211,28 @@ sz layer_index(int layer) {
         throw std::invalid_argument("DeepSeek V4.1 Engram layer is not present");
     return static_cast<sz>(id - engram_layers.begin());
 }
-void project_tile(const RankScratch& s, const LayerWeights& w, const EngramRankBatch& b,
-                  GatherTile tile) {
+void project_tile(const RankScratch& s, sz idx, const EngramRankBatch& b, GatherTile tile) {
+    const auto& w = s.layers[idx];
     const auto* in = ptr<const uint16_t>(s.gathered[tile.slot]);
     auto* res = static_cast<uint16_t*>(b.residual);
     auto* out = ptr<uint16_t>(s.projected);
-    auto* pk = ptr<uint8_t>(s.projection_packed);
-    for (int p0 = 0; p0 < tile.rows;) {
-        const int rem = tile.rows - p0;
-        int c = std::min(rem, kPMax);
-        if (rem > c && rem - c < kPMin)
-            c = rem - kPMin;
-        const auto o = static_cast<sz>(p0);
-        ck(linear_prefill_mxfp8(in + (o * kInW), w.projection, out + (o * kPrW), c, pk,
-                                pk + (static_cast<sz>(c) * kInW), b.stream));
-        p0 += c;
+    const auto& ww = s.wide_w[idx].query_b;
+    const bool wide_ok = s.wide_proj && s.wide_proj->prepared();
+    if (wide_ok && tile.rows >= wide_projection_min_rows) {
+        s.wide_proj->project(ww, {in, out, tile.rows, b.stream});
+    } else if (!wide_ok || tile.rows < kPMin ||
+               !s.wide_proj->try_project_1sm(ww, {in, out, tile.rows, b.stream})) {
+        auto* pk = ptr<uint8_t>(s.projection_packed);
+        for (int p0 = 0; p0 < tile.rows;) {
+            const int rem = tile.rows - p0;
+            int c = std::min(rem, kPMax);
+            if (rem > c && rem - c < kPMin)
+                c = rem - kPMin;
+            const auto o = static_cast<sz>(p0);
+            ck(linear_prefill_mxfp8(in + (o * kInW), w.projection, out + (o * kPrW), c, pk,
+                                    pk + (static_cast<sz>(c) * kInW), b.stream));
+            p0 += c;
+        }
     }
     ck(engram_gate(res + (static_cast<sz>(tile.first) * hc_streams * hidden_width), w.query_gain,
                    s.projected.data(), w.key_gain,
@@ -342,7 +360,7 @@ void Engram::apply_prefetched_rank(int layer, const EngramRankBatch& b, int rank
         } else {
             p.main_stream = nullptr;
         }
-        project_tile(s, s.layers[idx], b, {f, n, slot});
+        project_tile(s, idx, b, {f, n, slot});
         if (b.rows > st.tile_rows)
             ck(cudaEventRecord(p.consumed[slot], b.stream));
     }
@@ -391,7 +409,7 @@ void Engram::apply_rank_p2p(int layer, const EngramRankBatch& b, int rank) const
         ck(engram_gather_p2p(b.ids_history + (static_cast<sz>(f) * engram_lookbacks),
                              ptr<const u32>(s.token_map), st.layouts[idx], st.peers[idx],
                              s.gathered[0].data(), n, b.stream));
-        project_tile(s, s.layers[idx], b, {f, n, 0});
+        project_tile(s, idx, b, {f, n, 0});
     }
 }
 sz Engram::device_bytes() const noexcept {
@@ -400,6 +418,8 @@ sz Engram::device_bytes() const noexcept {
         const auto& r = storage_->scratch[i];
         n += r.token_map.size() + r.gathered[0].size() + r.gathered[1].size() +
              r.projection_packed.size() + r.projected.size();
+        if (r.wide_proj)
+            n += r.wide_proj->device_bytes();
     }
     return n;
 }

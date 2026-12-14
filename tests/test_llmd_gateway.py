@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 AGENTX = Path(__file__).resolve().parents[1] / "benchmarks/agentx"
 ENVOY_BIN = Path("/data1/shared/dongwu.chen/bin/envoy-1.40.2")
 CIRCUIT_BREAKER_LIMIT = 2048
+DEP4_CONCURRENCY = 256
 DEP8_CONCURRENCY = 512
 
 
@@ -65,9 +66,9 @@ def test_gateway_single_thread_cores(
 ) -> None:
     siblings = {cpu: str(cpu) for cpu in range(48)}
     assert _gateway_cpus(tmp_path, monkeypatch, siblings) == {
-        "native": ",".join(map(str, range(44))),
-        "envoy": "44,45",
-        "epp": "46,47",
+        "native": ",".join(map(str, range(40))),
+        "envoy": "40,41,42,43",
+        "epp": "44,45,46,47",
     }
     assert "cpu_sharing=" not in capsys.readouterr().out
 
@@ -84,27 +85,35 @@ def test_gateway_sparse_affinity_keeps_allowed_siblings_together(
         10: "10,42",
         12: "12,44",
         14: "14,46",
+        16: "16,48",
+        18: "18,50",
+        20: "20,52",
+        22: "22,54",
         33: "1,33",
         34: "2,34",
         36: "4,36",
         42: "10,42",
         44: "12,44",
         46: "14,46",
+        48: "16,48",
+        50: "18,50",
+        52: "20,52",
+        54: "22,54",
     }
     assert _gateway_cpus(tmp_path, monkeypatch, siblings) == {
         "native": "2,4,6,7,8,34,36",
-        "envoy": "10,12,42,44",
-        "epp": "14,33,46",
+        "envoy": "10,12,14,16,42,44,46,48",
+        "epp": "18,20,22,33,50,52,54",
     }
     assert "cpu_sharing=" not in capsys.readouterr().out
 
 
-def test_gateway_seven_physical_cores_share_affinity(
+def test_gateway_eleven_physical_cores_share_affinity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    siblings = {cpu: f"{core},{core + 7}" for core in range(7) for cpu in (core, core + 7)}
+    siblings = {cpu: f"{core},{core + 11}" for core in range(11) for cpu in (core, core + 11)}
     assert _gateway_cpus(tmp_path, monkeypatch, siblings) == dict.fromkeys(
-        ("native", "envoy", "epp"), "0,1,2,3,4,5,6,7,8,9,10,11,12,13"
+        ("native", "envoy", "epp"), ",".join(map(str, range(22)))
     )
     assert "cpu_sharing=insufficient_cores" in capsys.readouterr().out.splitlines()
 
@@ -147,7 +156,7 @@ def test_gateway_dep8_cpu_pinning_and_insufficient_cores(
 @pytest.mark.parametrize(
     "case",
     [
-        GatewayCase(4, 0.03125, "2", "512MiB", 65528),
+        GatewayCase(4, 0.015625, "4", "1GiB", 65528),
         GatewayCase(8, 0.015625, "4", "2GiB", 65524),
     ],
     ids=["dep4", "dep8"],
@@ -241,7 +250,8 @@ def test_agentx_topology_metadata_and_scoring_gates(monkeypatch: pytest.MonkeyPa
     )
 
     score_mod = _load(monkeypatch, "score")
-    assert DEP8_CONCURRENCY in score_mod.ALLOWED_CONCURRENCIES
+    assert score_mod.DEEPSEEK_CONCURRENCY == DEP4_CONCURRENCY
+    assert {64, 128, DEP4_CONCURRENCY, DEP8_CONCURRENCY}.issubset(score_mod.ALLOWED_CONCURRENCIES)
     assert score_mod.DEEPSEEK_CHIP_COUNTS == (2, 4, 8)
     ds_agg = {"metadata": {"dataset": {"loader": score_mod.DEEPSEEK_TRACE}}}
     qwen_agg = {"metadata": {"dataset": {"loader": "semianalysis_cc_traces_weka_062126_256k"}}}

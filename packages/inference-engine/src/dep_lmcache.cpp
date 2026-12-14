@@ -489,6 +489,146 @@ struct DepLmcache::Impl {
         pend.runs.clear();
         pend.age_waves = 0;
     }
+    void stage_rank(int rank, cache::DepPageCache& cache, std::vector<DepStagedOffload>& out) {
+        auto& pend = pending_offloads[static_cast<std::size_t>(rank)];
+        if (pend.pages.empty())
+            return;
+        const auto buffered = static_cast<uint32_t>(pend.pages.size());
+        pending_buffered_pages.fetch_sub(buffered, std::memory_order_release);
+        std::size_t start = 0;
+        while (start < pend.pages.size()) {
+            const uint32_t want = static_cast<uint32_t>(std::min<std::size_t>(
+                pend.pages.size() - start, static_cast<std::size_t>(kMaxChunkPages)));
+            const std::size_t next = start + want;
+            const auto st = cache.stats();
+            bool reserved = false;
+            if (kv.api->ready(kv.ctx) != 0 && st.capacity - st.pinned_pages >= decode_headroom) {
+                const Lock lk(mu);
+                auto& infl = inflight_offload_pages[static_cast<std::size_t>(rank)];
+                if (infl + want <= kMaxInflightOffloadPagesPerRank) {
+                    infl += want;
+                    reserved = true;
+                }
+            }
+            if (!reserved) {
+                release_skipped_chunk(cache, pend.pages, pend.runs, start, next);
+                start = next;
+                continue;
+            }
+            inflight_offloads.fetch_add(1, std::memory_order_acq_rel);
+            DepStagedOffload chunk{};
+            chunk.rank = rank;
+            chunk.pin_leaves = take_chunk_leaves(cache, pend.runs, start, next);
+            chunk.page_ids.reserve(want);
+            chunk.keys.reserve(want);
+            for (uint32_t i = 0; i < want; ++i) {
+                chunk.page_ids.push_back(static_cast<uint32_t>(pend.pages[start + i].page_id));
+                chunk.keys.push_back(pend.pages[start + i].ext_key);
+            }
+            out.push_back(std::move(chunk));
+            start = next;
+        }
+        pend.pages.clear();
+        pend.runs.clear();
+        pend.age_waves = 0;
+    }
+    void fail_staged(DepStagedOffload& chunk) noexcept {
+        const auto count = static_cast<uint32_t>(chunk.keys.size());
+        for (const auto& k : chunk.keys)
+            dedup.unmark(k);
+        offload_skipped.fetch_add(count, std::memory_order_relaxed);
+        {
+            const Lock lk(mu);
+            completed_offloads.push_back(
+                DepOffloadDone{chunk.rank, count, std::move(chunk.pin_leaves)});
+            has_done.store(true, std::memory_order_release);
+        }
+        inflight_offloads.fetch_sub(1, std::memory_order_release);
+        if (wake)
+            wake();
+    }
+    void dispatch_staged_chunk(DepStagedOffload& chunk) {
+        const auto want = static_cast<uint32_t>(chunk.page_ids.size());
+        SglangModelKvStagingV2 staging{};
+        SglangErrorV1 err{};
+        if (model.kv_staging_acquire(chunk.rank, want, staging, &err) != SGLANG_MODEL_V2_OK ||
+            staging.max_pages == 0 || staging.host_ptr == nullptr) {
+            fail_staged(chunk);
+            return;
+        }
+        const uint32_t count = std::min(want, staging.max_pages);
+        if (count < want) {
+            for (uint32_t i = count; i < want; ++i)
+                dedup.unmark(chunk.keys[i]);
+            offload_skipped.fetch_add(want - count, std::memory_order_relaxed);
+            chunk.keys.resize(count);
+            const Lock lk(mu);
+            auto& infl = inflight_offload_pages[static_cast<std::size_t>(chunk.rank)];
+            infl = infl >= (want - count) ? infl - (want - count) : 0;
+        }
+        SglangErrorV1 eerr{};
+        if (model.kv_pages_export_async(chunk.rank, chunk.page_ids.data(), count, staging.handle,
+                                        &eerr) != SGLANG_MODEL_V2_OK) {
+            model.kv_staging_release(staging.handle);
+            fail_staged(chunk);
+            return;
+        }
+        auto ctx = std::make_unique<OffloadCtx>(OffloadCtx{
+            this,
+            chunk.rank,
+            staging.handle,
+            count,
+            std::move(chunk.keys),
+            std::move(chunk.pin_leaves),
+        });
+        const SglangKvStoreReqV1 sreq{
+            ctx->keys.data(),
+            staging.host_ptr,
+            count,
+            static_cast<uint32_t>(cache::dep_page_bytes),
+            offload_wait_ready,
+            ctx.get(),
+        };
+        SglangErrorV1 serr{};
+        OffloadCtx* raw = ctx.release();
+        if (kv.api->store_async(kv.ctx, &sreq, offload_on_done, raw, &serr) != SGLANG_KVCACHE_OK)
+            complete_offload(std::unique_ptr<OffloadCtx>(raw), OffloadResult{false, 0});
+    }
+    void buffer_wave_pages(int rank, cache::DepPageCache& cache,
+                           std::span<const cache::DepPublishedPage> pages,
+                           std::span<const std::size_t> run_ends) {
+        auto& pend = pending_offloads[static_cast<std::size_t>(rank)];
+        std::size_t run_begin = 0;
+        uint32_t added = 0;
+        uint64_t dups = 0;
+        const auto push_run = [&](std::size_t run_end) {
+            if (run_end <= run_begin)
+                return;
+            const std::size_t out_begin = pend.pages.size();
+            for (std::size_t i = run_begin; i < run_end; ++i) {
+                if (dedup.try_mark(pages[i].ext_key))
+                    pend.pages.push_back(pages[i]);
+                else
+                    ++dups;
+            }
+            if (pend.pages.size() > out_begin) {
+                const int32_t leaf = pages[run_end - 1].page_id;
+                cache.pin_chain(leaf);
+                pend.runs.push_back(PendingRun{out_begin, pend.pages.size(), leaf});
+                added += static_cast<uint32_t>(pend.pages.size() - out_begin);
+            }
+            run_begin = run_end;
+        };
+        for (const std::size_t re : run_ends)
+            if (re <= pages.size())
+                push_run(re);
+        if (run_begin < pages.size())
+            push_run(pages.size());
+        if (dups != 0)
+            offload_skipped.fetch_add(dups, std::memory_order_relaxed);
+        if (added != 0)
+            pending_buffered_pages.fetch_add(added, std::memory_order_release);
+    }
     void discard_rank(int rank, cache::DepPageCache& cache) noexcept {
         auto& pend = pending_offloads[static_cast<std::size_t>(rank)];
         if (pend.pages.empty())
@@ -564,37 +704,8 @@ void DepLmcache::submit_offload_wave(int rank, cache::DepPageCache& cache,
                                      std::span<const std::size_t> run_ends) {
     if (!impl_->active || pages.empty())
         return;
+    impl_->buffer_wave_pages(rank, cache, pages, run_ends);
     auto& pend = impl_->pending_offloads[static_cast<std::size_t>(rank)];
-    std::size_t run_begin = 0;
-    uint32_t added = 0;
-    uint64_t dups = 0;
-    const auto push_run = [&](std::size_t run_end) {
-        if (run_end <= run_begin)
-            return;
-        const std::size_t out_begin = pend.pages.size();
-        for (std::size_t i = run_begin; i < run_end; ++i) {
-            if (impl_->dedup.try_mark(pages[i].ext_key))
-                pend.pages.push_back(pages[i]);
-            else
-                ++dups;
-        }
-        if (pend.pages.size() > out_begin) {
-            const int32_t leaf = pages[run_end - 1].page_id;
-            cache.pin_chain(leaf);
-            pend.runs.push_back(PendingRun{out_begin, pend.pages.size(), leaf});
-            added += static_cast<uint32_t>(pend.pages.size() - out_begin);
-        }
-        run_begin = run_end;
-    };
-    for (const std::size_t re : run_ends)
-        if (re <= pages.size())
-            push_run(re);
-    if (run_begin < pages.size())
-        push_run(pages.size());
-    if (dups != 0)
-        impl_->offload_skipped.fetch_add(dups, std::memory_order_relaxed);
-    if (added != 0)
-        impl_->pending_buffered_pages.fetch_add(added, std::memory_order_release);
     if (!pend.pages.empty()) {
         ++pend.age_waves;
         if (impl_->should_flush_rank(pend, cache))
@@ -610,6 +721,40 @@ void DepLmcache::tick_offload_age(int rank, cache::DepPageCache& cache) {
     ++pend.age_waves;
     if (impl_->should_flush_rank(pend, cache))
         impl_->flush_rank(rank, cache);
+}
+void DepLmcache::stage_offload_wave(int rank, cache::DepPageCache& cache,
+                                    std::span<const cache::DepPublishedPage> pages,
+                                    std::span<const std::size_t> run_ends,
+                                    std::vector<DepStagedOffload>& out) {
+    if (!impl_->active || pages.empty())
+        return;
+    impl_->buffer_wave_pages(rank, cache, pages, run_ends);
+    auto& pend = impl_->pending_offloads[static_cast<std::size_t>(rank)];
+    if (!pend.pages.empty()) {
+        ++pend.age_waves;
+        if (impl_->should_flush_rank(pend, cache))
+            impl_->stage_rank(rank, cache, out);
+    }
+}
+void DepLmcache::tick_offload_age_staged(int rank, cache::DepPageCache& cache,
+                                         std::vector<DepStagedOffload>& out) {
+    if (!impl_->active)
+        return;
+    auto& pend = impl_->pending_offloads[static_cast<std::size_t>(rank)];
+    if (pend.pages.empty())
+        return;
+    ++pend.age_waves;
+    if (impl_->should_flush_rank(pend, cache))
+        impl_->stage_rank(rank, cache, out);
+}
+void DepLmcache::dispatch_offload_batch(std::vector<DepStagedOffload>& batch) {
+    if (!impl_->active) {
+        batch.clear();
+        return;
+    }
+    for (auto& chunk : batch)
+        impl_->dispatch_staged_chunk(chunk);
+    batch.clear();
 }
 void DepLmcache::flush_offload_rank(int rank, cache::DepPageCache& cache) {
     if (!impl_->active)

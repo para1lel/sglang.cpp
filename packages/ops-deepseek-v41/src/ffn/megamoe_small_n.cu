@@ -15,9 +15,7 @@ constexpr int kTileM = 128;
 constexpr int kTileK = 128;
 constexpr int kMaxExperts = 384;
 constexpr int kThreads = 192;
-constexpr int kSmallNMaxN = 384;
-constexpr int kSmallNLargeKMaxN = 64;
-constexpr int kSmallNTep2MaxN = 144;
+constexpr int kSmallNMaxCap = 8192;
 int32_t set_small_n_err(SglangErrorV1* err, const std::string& msg) noexcept {
     if (err != nullptr) {
         const size_t n = std::min(msg.size(), sizeof(err->message) - 1);
@@ -106,6 +104,9 @@ __device__ __forceinline__ void tcgen05_commit(BarAddr bar) {
     asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(bar.addr)
                  : "memory");
 }
+__device__ __forceinline__ uint32_t pack2_bf16(uint16_t a, uint16_t b) {
+    return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16U);
+}
 struct SmallNArgs {
     const int32_t* tokens_per_expert;
     const uint8_t* weight_scales;
@@ -122,21 +123,18 @@ struct WorkTile {
     int n_start;
     int n_cnt;
 };
-template <int TileN, int Stages, int KSub> struct CompactShared {
+template <int TileN, int Stages, int KSub, int AccBufs> struct CompactShared {
     uint8_t a[Stages][KSub][kTileM][kTileK];
     uint8_t b[Stages][KSub][TileN][kTileK];
     uint32_t sfa[Stages][KSub][32][4];
     uint32_t sfb[Stages][KSub][32][4];
-    uint64_t tma_bar[Stages];
-    uint64_t b_bar[Stages];
+    uint64_t stage_bar[Stages];
     uint64_t empty_bar[Stages];
-    uint64_t acc_full_bar[2];
-    uint64_t acc_empty_bar[2];
+    uint64_t acc_full_bar[AccBufs];
+    uint64_t acc_empty_bar[AccBufs];
     uint32_t tmem_base;
     uint32_t active_experts;
     uint32_t total_en_tiles;
-    uint32_t warp_ae[12];
-    uint32_t warp_nt[12];
     uint16_t active_e[kMaxExperts];
     uint16_t active_c[kMaxExperts];
     uint16_t active_prefix[kMaxExperts + 1];
@@ -152,8 +150,13 @@ __device__ __forceinline__ uint32_t warp_scan_sum(uint32_t val) {
     }
     return val;
 }
-template <int TileN, typename Sh>
-__device__ __forceinline__ void compact_pass_count(Sh& sh, const uint16_t* raw_c, int experts) {
+struct CompactBufs {
+    uint32_t* warp_ae;
+    uint32_t* warp_nt;
+};
+template <int TileN>
+__device__ __forceinline__ void compact_pass_count(CompactBufs buf, const uint16_t* raw_c,
+                                                   int experts) {
     const uint32_t warp = threadIdx.x >> 5U;
     const uint32_t lane = threadIdx.x & 31U;
 #pragma unroll
@@ -165,13 +168,14 @@ __device__ __forceinline__ void compact_pass_count(Sh& sh, const uint16_t* raw_c
         const uint32_t mask = __ballot_sync(0xffffffffU, c > 0U ? 1 : 0);
         const uint32_t nt_inc = warp_scan_sum<0xffffffffU, 32U>(nt);
         if (lane == 31U) {
-            sh.warp_ae[chunk] = static_cast<uint32_t>(__popc(mask));
-            sh.warp_nt[chunk] = nt_inc;
+            buf.warp_ae[chunk] = static_cast<uint32_t>(__popc(mask));
+            buf.warp_nt[chunk] = nt_inc;
         }
     }
 }
 template <int TileN, typename Sh>
-__device__ __forceinline__ void compact_pass_write(Sh& sh, const uint16_t* raw_c, int experts) {
+__device__ __forceinline__ void compact_pass_write(Sh& sh, CompactBufs buf, const uint16_t* raw_c,
+                                                   int experts) {
     const uint32_t warp = threadIdx.x >> 5U;
     const uint32_t lane = threadIdx.x & 31U;
 #pragma unroll
@@ -184,30 +188,33 @@ __device__ __forceinline__ void compact_pass_write(Sh& sh, const uint16_t* raw_c
         const uint32_t nt_inc = warp_scan_sum<0xffffffffU, 32U>(nt);
         if (c > 0U) {
             const uint32_t ae_idx =
-                sh.warp_ae[chunk] + static_cast<uint32_t>(__popc(mask & ((1U << lane) - 1U)));
+                buf.warp_ae[chunk] + static_cast<uint32_t>(__popc(mask & ((1U << lane) - 1U)));
             sh.active_e[ae_idx] = static_cast<uint16_t>(e);
             sh.active_c[ae_idx] = static_cast<uint16_t>(c);
-            sh.active_prefix[ae_idx] = static_cast<uint16_t>(sh.warp_nt[chunk] + nt_inc - nt);
+            sh.active_prefix[ae_idx] = static_cast<uint16_t>(buf.warp_nt[chunk] + nt_inc - nt);
         }
     }
 }
 template <int TileN, typename Sh>
 __device__ __forceinline__ void compact_experts(Sh& sh, const int32_t* tpe, int experts) {
     auto* raw_c = reinterpret_cast<uint16_t*>(sh.a);
+    auto* warp_ae = reinterpret_cast<uint32_t*>(sh.a) + 256;
+    auto* warp_nt = warp_ae + 16;
+    const CompactBufs buf{warp_ae, warp_nt};
     for (int e = static_cast<int>(threadIdx.x); e < experts; e += kThreads)
         raw_c[e] = static_cast<uint16_t>(tpe[e]);
     __syncthreads();
-    compact_pass_count<TileN>(sh, raw_c, experts);
+    compact_pass_count<TileN>(buf, raw_c, experts);
     __syncthreads();
     const uint32_t warp = threadIdx.x >> 5U;
     const uint32_t lane = threadIdx.x & 31U;
     if (warp == 0U && lane < 12U) {
-        const uint32_t ae_v = sh.warp_ae[lane];
-        const uint32_t nt_v = sh.warp_nt[lane];
+        const uint32_t ae_v = warp_ae[lane];
+        const uint32_t nt_v = warp_nt[lane];
         const uint32_t ae_inc = warp_scan_sum<0xfffU, 16U>(ae_v);
         const uint32_t nt_inc = warp_scan_sum<0xfffU, 16U>(nt_v);
-        sh.warp_ae[lane] = ae_inc - ae_v;
-        sh.warp_nt[lane] = nt_inc - nt_v;
+        warp_ae[lane] = ae_inc - ae_v;
+        warp_nt[lane] = nt_inc - nt_v;
         if (lane == 11U) {
             sh.active_experts = ae_inc;
             sh.total_en_tiles = nt_inc;
@@ -215,7 +222,7 @@ __device__ __forceinline__ void compact_experts(Sh& sh, const int32_t* tpe, int 
         }
     }
     __syncthreads();
-    compact_pass_write<TileN>(sh, raw_c, experts);
+    compact_pass_write<TileN>(sh, buf, raw_c, experts);
     __syncthreads();
 }
 template <int TileN, typename Sh>
@@ -247,33 +254,45 @@ struct LoadBCtx {
     int k_tiles;
     bool tma_sfb;
 };
-template <int TileN, int Stages, int KSub>
-__device__ __forceinline__ void load_b_subtile(CompactShared<TileN, Stages, KSub>& sh,
+template <int TileN, int Stages, int KSub, int AccBufs>
+__device__ __forceinline__ void load_b_subtile(CompactShared<TileN, Stages, KSub, AccBufs>& sh,
                                                const LoadBCtx& ctx) {
     const uint32_t lane = threadIdx.x & 31U;
     const uint32_t total_vecs = static_cast<uint32_t>(ctx.wt.n_cnt) * 8U;
     const size_t k_off = static_cast<size_t>(ctx.kt + ctx.ks) * static_cast<size_t>(kTileK);
+    const auto u_n_start = static_cast<uint32_t>(ctx.wt.n_start);
     for (uint32_t idx = lane; idx < total_vecs; idx += 32U) {
         const uint32_t r = idx >> 3U;
         const uint32_t c16 = idx & 7U;
-        const size_t row_off = static_cast<size_t>(static_cast<uint32_t>(ctx.wt.n_start) + r) *
-                               static_cast<size_t>(ctx.k_stride);
+        const size_t row_off =
+            static_cast<size_t>(u_n_start + r) * static_cast<size_t>(ctx.k_stride);
         const uint8_t* src = ctx.b_base + row_off + k_off + (static_cast<size_t>(c16) * 16U);
         const uint32_t dst = sm_addr(&sh.b[ctx.stage][ctx.ks][r][(c16 ^ (r & 7U)) * 16U]);
         asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16;" ::"r"(dst), "l"(src)
                      : "memory");
     }
-    if (!ctx.tma_sfb && lane < static_cast<uint32_t>(TileN)) {
-        uint32_t v = 0x7f7f7f7fU;
-        if (lane < static_cast<uint32_t>(ctx.wt.n_cnt)) {
-            const uint32_t lr = static_cast<uint32_t>(ctx.wt.n_start) + lane;
-            const size_t tile = (static_cast<size_t>(lr >> 7U) * static_cast<size_t>(ctx.k_tiles)) +
-                                static_cast<size_t>(ctx.kt + ctx.ks);
-            const size_t off = (tile * 512U) + (static_cast<size_t>(lr & 31U) * 16U) +
-                               (static_cast<size_t>((lr & 127U) >> 5U) * 4U);
-            v = *reinterpret_cast<const uint32_t*>(ctx.sfb_base + off);
+    if (!ctx.tma_sfb && ctx.stage >= 0 && ctx.stage < Stages && ctx.ks >= 0 && ctx.ks < KSub &&
+        lane < 32U) {
+        constexpr uint32_t kCols = (TileN + 31) / 32;
+        uint32_t (&sfb_tile)[32][4] = sh.sfb[ctx.stage][ctx.ks];
+#pragma unroll
+        for (uint32_t col = 0U; col < kCols; ++col) {
+            const uint32_t r = (col * 32U) + lane;
+            if (r < static_cast<uint32_t>(TileN)) {
+                const bool valid = r < static_cast<uint32_t>(ctx.wt.n_cnt);
+                const uint32_t lr = u_n_start + (valid ? r : 0U);
+                const size_t tile =
+                    (static_cast<size_t>(lr >> 7U) * static_cast<size_t>(ctx.k_tiles)) +
+                    static_cast<size_t>(ctx.kt + ctx.ks);
+                const size_t off = (tile * 512U) + (static_cast<size_t>(lr & 31U) * 16U) +
+                                   (static_cast<size_t>((lr & 127U) >> 5U) * 4U);
+                const uint32_t dst = sm_addr(&sfb_tile[lane][col]);
+                const uint32_t src_sz = valid ? 4U : 0U;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst),
+                             "l"(ctx.sfb_base + off), "r"(src_sz)
+                             : "memory");
+            }
         }
-        sh.sfb[ctx.stage][ctx.ks][lane][0] = v;
     }
 }
 struct StageTmaCtx {
@@ -287,26 +306,26 @@ struct StageTmaCtx {
     int sub_cnt;
     bool tma_sfb;
 };
-template <int TileN, int Stages, int KSub>
-__device__ __forceinline__ void issue_stage_tma(CompactShared<TileN, Stages, KSub>& sh,
+template <int TileN, int Stages, int KSub, int AccBufs>
+__device__ __forceinline__ void issue_stage_tma(CompactShared<TileN, Stages, KSub, AccBufs>& sh,
                                                 const StageTmaCtx& ctx) {
-    const BarAddr tb = bar_addr(&sh.tma_bar[ctx.stage]);
+    const BarAddr sb = bar_addr(&sh.stage_bar[ctx.stage]);
     const uint32_t tx =
         static_cast<uint32_t>(ctx.sub_cnt) * (8192U + 512U + (ctx.tma_sfb ? 512U : 0U));
-    bar_expect_tx(tb, tx);
+    bar_expect_tx(sb, tx);
 #pragma unroll
     for (int ks = 0; ks < KSub; ++ks) {
         if (ks < ctx.sub_cnt)
-            tma_load_a(ctx.w_map, sh.a[ctx.stage][ks], tb, {(ctx.kt + ks) * kTileK, ctx.w_row});
+            tma_load_a(ctx.w_map, sh.a[ctx.stage][ks], sb, {(ctx.kt + ks) * kTileK, ctx.w_row});
     }
     const uint32_t sf_bytes = static_cast<uint32_t>(ctx.sub_cnt) * 512U;
     const size_t kt_off = static_cast<size_t>(ctx.kt) * 512U;
-    tma_load_1d({sh.sfa[ctx.stage][0], ctx.sfa_base + kt_off, sf_bytes}, tb);
+    tma_load_1d({sh.sfa[ctx.stage][0], ctx.sfa_base + kt_off, sf_bytes}, sb);
     if (ctx.tma_sfb)
-        tma_load_1d({sh.sfb[ctx.stage][0], ctx.sfb_base + ctx.sfb_blk_off + kt_off, sf_bytes}, tb);
+        tma_load_1d({sh.sfb[ctx.stage][0], ctx.sfb_base + ctx.sfb_blk_off + kt_off, sf_bytes}, sb);
 }
-template <int TileN, int Stages, int KSub>
-__device__ __forceinline__ void run_producer(CompactShared<TileN, Stages, KSub>& sh,
+template <int TileN, int Stages, int KSub, int AccBufs>
+__device__ __forceinline__ void run_producer(CompactShared<TileN, Stages, KSub, AccBufs>& sh,
                                              const CUtensorMap* w_map, const SmallNArgs& args,
                                              GridDims dims) {
     const uint32_t lane = threadIdx.x & 31U;
@@ -341,10 +360,8 @@ __device__ __forceinline__ void run_producer(CompactShared<TileN, Stages, KSub>&
                     load_b_subtile(
                         sh, {b_base, sfb_base, wt, stage, ks, kt, args.k, dims.k_tiles, tma_sfb});
             }
-            if (!tma_sfb)
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(
-                             sm_addr(&sh.b_bar[stage]))
+                             sm_addr(&sh.stage_bar[stage]))
                          : "memory");
             if (++stage == Stages) {
                 stage = 0;
@@ -361,8 +378,8 @@ struct MmaSubCtx {
     int ks;
     bool first_k;
 };
-template <int TileN, int Stages, int KSub>
-__device__ __forceinline__ void issue_mma_subtile(CompactShared<TileN, Stages, KSub>& sh,
+template <int TileN, int Stages, int KSub, int AccBufs>
+__device__ __forceinline__ void issue_mma_subtile(CompactShared<TileN, Stages, KSub, AccBufs>& sh,
                                                   const MmaSubCtx& ctx) {
     constexpr uint32_t ins = (static_cast<uint32_t>(kTileM / 16) << 24) | (1U << 23) |
                              (static_cast<uint32_t>(TileN / 8) << 17) | (5U << 7);
@@ -380,10 +397,11 @@ __device__ __forceinline__ void issue_mma_subtile(CompactShared<TileN, Stages, K
                      : "memory");
     }
 }
-template <int TileN, int Stages, int KSub>
-__device__ __forceinline__ void run_mma(CompactShared<TileN, Stages, KSub>& sh, GridDims dims) {
+template <int TileN, int Stages, int KSub, int AccBufs>
+__device__ __forceinline__ void run_mma(CompactShared<TileN, Stages, KSub, AccBufs>& sh,
+                                        GridDims dims) {
     const uint32_t tmem = sh.tmem_base;
-    const uint32_t sa = tmem + (2U * static_cast<uint32_t>(TileN));
+    const uint32_t sa = tmem + (static_cast<uint32_t>(AccBufs) * static_cast<uint32_t>(TileN));
     const uint32_t sb = sa + 4U;
     int stage = 0;
     uint32_t acc_slot = 0U;
@@ -395,8 +413,7 @@ __device__ __forceinline__ void run_mma(CompactShared<TileN, Stages, KSub>& sh, 
         const uint32_t acc_tmem = tmem + (acc_slot * static_cast<uint32_t>(TileN));
         for (int kt = 0; kt < dims.k_tiles; kt += KSub) {
             const int sub_cnt = min(KSub, dims.k_tiles - kt);
-            bar_wait(bar_addr(&sh.tma_bar[stage]), cons_phase);
-            bar_wait(bar_addr(&sh.b_bar[stage]), cons_phase);
+            bar_wait(bar_addr(&sh.stage_bar[stage]), cons_phase);
             cuda::ptx::tcgen05_fence_after_thread_sync();
 #pragma unroll
             for (int ks = 0; ks < KSub; ++ks) {
@@ -410,13 +427,86 @@ __device__ __forceinline__ void run_mma(CompactShared<TileN, Stages, KSub>& sh, 
             }
         }
         tcgen05_commit(bar_addr(&sh.acc_full_bar[acc_slot]));
-        acc_slot ^= 1U;
-        if (acc_slot == 0U)
+        if constexpr (AccBufs == 2) {
+            acc_slot ^= 1U;
+            if (acc_slot == 0U)
+                acc_empty_phase ^= 1U;
+        } else {
             acc_empty_phase ^= 1U;
+        }
     }
 }
-template <int TileN, int Stages, int KSub>
-__device__ __forceinline__ void run_epilogue(CompactShared<TileN, Stages, KSub>& sh,
+__device__ __forceinline__ void transpose_bf16_8x8(uint16_t (&v)[8], uint32_t sub) {
+    const bool b0 = (sub & 1U) != 0U;
+    const uint32_t r1a =
+        __shfl_xor_sync(0xffffffffU, b0 ? pack2_bf16(v[0], v[2]) : pack2_bf16(v[1], v[3]), 1);
+    const uint32_t r1b =
+        __shfl_xor_sync(0xffffffffU, b0 ? pack2_bf16(v[4], v[6]) : pack2_bf16(v[5], v[7]), 1);
+    if (b0) {
+        v[0] = static_cast<uint16_t>(r1a);
+        v[2] = static_cast<uint16_t>(r1a >> 16U);
+        v[4] = static_cast<uint16_t>(r1b);
+        v[6] = static_cast<uint16_t>(r1b >> 16U);
+    } else {
+        v[1] = static_cast<uint16_t>(r1a);
+        v[3] = static_cast<uint16_t>(r1a >> 16U);
+        v[5] = static_cast<uint16_t>(r1b);
+        v[7] = static_cast<uint16_t>(r1b >> 16U);
+    }
+    const bool b1 = (sub & 2U) != 0U;
+    const uint32_t r2a =
+        __shfl_xor_sync(0xffffffffU, b1 ? pack2_bf16(v[0], v[1]) : pack2_bf16(v[2], v[3]), 2);
+    const uint32_t r2b =
+        __shfl_xor_sync(0xffffffffU, b1 ? pack2_bf16(v[4], v[5]) : pack2_bf16(v[6], v[7]), 2);
+    if (b1) {
+        v[0] = static_cast<uint16_t>(r2a);
+        v[1] = static_cast<uint16_t>(r2a >> 16U);
+        v[4] = static_cast<uint16_t>(r2b);
+        v[5] = static_cast<uint16_t>(r2b >> 16U);
+    } else {
+        v[2] = static_cast<uint16_t>(r2a);
+        v[3] = static_cast<uint16_t>(r2a >> 16U);
+        v[6] = static_cast<uint16_t>(r2b);
+        v[7] = static_cast<uint16_t>(r2b >> 16U);
+    }
+    const bool b2 = (sub & 4U) != 0U;
+    const uint32_t r3a =
+        __shfl_xor_sync(0xffffffffU, b2 ? pack2_bf16(v[0], v[1]) : pack2_bf16(v[4], v[5]), 4);
+    const uint32_t r3b =
+        __shfl_xor_sync(0xffffffffU, b2 ? pack2_bf16(v[2], v[3]) : pack2_bf16(v[6], v[7]), 4);
+    if (b2) {
+        v[0] = static_cast<uint16_t>(r3a);
+        v[1] = static_cast<uint16_t>(r3a >> 16U);
+        v[2] = static_cast<uint16_t>(r3b);
+        v[3] = static_cast<uint16_t>(r3b >> 16U);
+    } else {
+        v[4] = static_cast<uint16_t>(r3a);
+        v[5] = static_cast<uint16_t>(r3a >> 16U);
+        v[6] = static_cast<uint16_t>(r3b);
+        v[7] = static_cast<uint16_t>(r3b >> 16U);
+    }
+}
+__device__ __forceinline__ void store_vec8_shfl(const uint32_t* vals, int n_cnt,
+                                                __nv_bfloat16* d_row_base, size_t m_stride) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t sub = tid & 7U;
+    const uint32_t grp_base = tid & ~7U;
+    uint16_t v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const __nv_bfloat16 bf = __float2bfloat16(__uint_as_float(vals[i]));
+        v[i] = *reinterpret_cast<const uint16_t*>(&bf);
+    }
+    transpose_bf16_8x8(v, sub);
+    if (static_cast<int>(sub) < n_cnt) {
+        auto* dst =
+            reinterpret_cast<uint4*>(d_row_base + (static_cast<size_t>(sub) * m_stride) + grp_base);
+        *dst = make_uint4(pack2_bf16(v[0], v[1]), pack2_bf16(v[2], v[3]), pack2_bf16(v[4], v[5]),
+                          pack2_bf16(v[6], v[7]));
+    }
+}
+template <int TileN, int Stages, int KSub, int AccBufs>
+__device__ __forceinline__ void run_epilogue(CompactShared<TileN, Stages, KSub, AccBufs>& sh,
                                              const SmallNArgs& args, GridDims dims) {
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5U;
@@ -429,35 +519,47 @@ __device__ __forceinline__ void run_epilogue(CompactShared<TileN, Stages, KSub>&
         bar_wait(bar_addr(&sh.acc_full_bar[acc_slot]), epi_phase);
         cuda::ptx::tcgen05_fence_after_thread_sync();
         const uint32_t base_addr = tmem + (acc_slot * static_cast<uint32_t>(TileN)) + warp_row_off;
-        uint32_t vals[TileN];
+        __nv_bfloat16* d_tile = args.out_ptrs[wt.expert] +
+                                (static_cast<size_t>(wt.n_start) * static_cast<size_t>(args.m)) +
+                                (static_cast<size_t>(wt.m_tile) * static_cast<size_t>(kTileM));
 #pragma unroll
         for (int nb = 0; nb < TileN; nb += 8) {
+            if (nb >= wt.n_cnt)
+                break;
             uint32_t tmp[8];
             cuda::ptx::tcgen05_ld_32x32b(tmp, base_addr + static_cast<uint32_t>(nb));
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                vals[nb + i] = tmp[i];
+            cuda::ptx::tcgen05_wait_ld();
+            if (nb + 8 >= wt.n_cnt) {
+                cuda::ptx::tcgen05_fence_before_thread_sync();
+                bar_arrive(bar_addr(&sh.acc_empty_bar[acc_slot]));
+            }
+            store_vec8_shfl(tmp, min(8, wt.n_cnt - nb),
+                            d_tile + (static_cast<size_t>(nb) * static_cast<size_t>(args.m)),
+                            static_cast<size_t>(args.m));
         }
-        cuda::ptx::tcgen05_wait_ld();
-        cuda::ptx::tcgen05_fence_before_thread_sync();
-        bar_arrive(bar_addr(&sh.acc_empty_bar[acc_slot]));
-        const size_t d_off = (static_cast<size_t>(wt.n_start) * static_cast<size_t>(args.m)) +
-                             (static_cast<size_t>(wt.m_tile) * static_cast<size_t>(kTileM)) +
-                             static_cast<size_t>(tid);
-        __nv_bfloat16* d_base = args.out_ptrs[wt.expert] + d_off;
-        for (int n = 0; n < wt.n_cnt; ++n)
-            d_base[static_cast<size_t>(n) * static_cast<size_t>(args.m)] =
-                __float2bfloat16(__uint_as_float(vals[n]));
-        acc_slot ^= 1U;
-        if (acc_slot == 0U)
+        if constexpr (AccBufs == 2) {
+            acc_slot ^= 1U;
+            if (acc_slot == 0U)
+                epi_phase ^= 1U;
+        } else {
             epi_phase ^= 1U;
+        }
     }
 }
-template <int TileN, int Stages, int KSub, int CtasPerSm>
+constexpr int tmem_cols_for(int need) noexcept {
+    if (need <= 32)
+        return 32;
+    if (need <= 64)
+        return 64;
+    if (need <= 128)
+        return 128;
+    return 256;
+}
+template <int TileN, int Stages, int KSub, int AccBufs, int CtasPerSm>
 __global__ __launch_bounds__(kThreads, CtasPerSm) void small_n_kernel(
     const __grid_constant__ CUtensorMap w_map, SmallNArgs args) {
     extern __shared__ uint8_t smem_raw[];
-    auto& sh = *reinterpret_cast<CompactShared<TileN, Stages, KSub>*>(smem_raw);
+    auto& sh = *reinterpret_cast<CompactShared<TileN, Stages, KSub, AccBufs>*>(smem_raw);
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5U;
     const uint32_t lane = tid & 31U;
@@ -469,14 +571,13 @@ __global__ __launch_bounds__(kThreads, CtasPerSm) void small_n_kernel(
         pdl_trigger();
         return;
     }
-    constexpr int kTmemCols = ((2 * TileN) + 8) <= 32 ? 32 : 64;
+    constexpr int kTmemCols = tmem_cols_for((AccBufs * TileN) + 8);
     if (tid == 0U) {
         for (int s = 0; s < Stages; ++s) {
-            bar_init(bar_addr(&sh.tma_bar[s]), 1U);
-            bar_init(bar_addr(&sh.b_bar[s]), 32U);
+            bar_init(bar_addr(&sh.stage_bar[s]), 33U);
             bar_init(bar_addr(&sh.empty_bar[s]), 1U);
         }
-        for (int a = 0; a < 2; ++a) {
+        for (int a = 0; a < AccBufs; ++a) {
             bar_init(bar_addr(&sh.acc_full_bar[a]), 1U);
             bar_init(bar_addr(&sh.acc_empty_bar[a]), 128U);
         }
@@ -552,7 +653,7 @@ bool get_weight_tmap(const SglangOpsDeepSeekRoutedGemmOpV1& op, CUtensorMap& out
     out = map;
     return true;
 }
-template <int TileN, int Stages, int KSub, int CtasPerSm>
+template <int TileN, int Stages, int KSub, int AccBufs, int CtasPerSm>
 bool ensure_smem_attr(int device, SglangErrorV1* err) {
     static std::mutex mu;
     static uint64_t ready_mask = 0;
@@ -563,8 +664,8 @@ bool ensure_smem_attr(int device, SglangErrorV1* err) {
         if (bit != 0ULL && (ready_mask & bit) != 0ULL)
             return true;
     }
-    constexpr int smem = static_cast<int>(sizeof(CompactShared<TileN, Stages, KSub>));
-    if (cudaFuncSetAttribute(small_n_kernel<TileN, Stages, KSub, CtasPerSm>,
+    constexpr int smem = static_cast<int>(sizeof(CompactShared<TileN, Stages, KSub, AccBufs>));
+    if (cudaFuncSetAttribute(small_n_kernel<TileN, Stages, KSub, AccBufs, CtasPerSm>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
         set_small_n_err(err, "MegaMoE small-N SMEM attribute failed");
         return false;
@@ -575,12 +676,12 @@ bool ensure_smem_attr(int device, SglangErrorV1* err) {
     }
     return true;
 }
-template <int TileN, int Stages, int KSub, int CtasPerSm>
+template <int TileN, int Stages, int KSub, int AccBufs, int CtasPerSm>
 int32_t launch_small_n_impl(const SglangOpsDeepSeekRoutedGemmOpV1& op, cudaStream_t stream,
                             SglangErrorV1* err) {
     CUtensorMap map{};
     if (!get_weight_tmap(op, map, err) ||
-        !ensure_smem_attr<TileN, Stages, KSub, CtasPerSm>(op.device, err))
+        !ensure_smem_attr<TileN, Stages, KSub, AccBufs, CtasPerSm>(op.device, err))
         return -1;
     const SmallNArgs args{
         op.tokens_per_expert,
@@ -598,12 +699,12 @@ int32_t launch_small_n_impl(const SglangOpsDeepSeekRoutedGemmOpV1& op, cudaStrea
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(static_cast<unsigned>(op.sm_count * CtasPerSm));
     cfg.blockDim = dim3(kThreads);
-    cfg.dynamicSmemBytes = sizeof(CompactShared<TileN, Stages, KSub>);
+    cfg.dynamicSmemBytes = sizeof(CompactShared<TileN, Stages, KSub, AccBufs>);
     cfg.stream = stream;
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
-    const cudaError_t st =
-        cudaLaunchKernelEx(&cfg, small_n_kernel<TileN, Stages, KSub, CtasPerSm>, map, args);
+    const cudaError_t st = cudaLaunchKernelEx(
+        &cfg, small_n_kernel<TileN, Stages, KSub, AccBufs, CtasPerSm>, map, args);
     if (st != cudaSuccess)
         return set_small_n_err(err,
                                std::string("MegaMoE small-N launch: ") + cudaGetErrorString(st));
@@ -624,7 +725,11 @@ bool routed_small_n_eligible(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept
     return (w_addr & 31U) == 0 && (ws_addr & 15U) == 0;
 }
 int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept {
-    if (!routed_small_n_eligible(op) || op.max_n <= 0 || op.max_n > kSmallNMaxN)
+    if (!routed_small_n_eligible(op) || op.max_n <= 0 || op.max_n > kSmallNMaxCap)
+        return 0;
+    const int64_t base_tiles =
+        static_cast<int64_t>(op.experts) * static_cast<int64_t>(op.m / kTileM);
+    if (base_tiles < static_cast<int64_t>(op.sm_count) * 3)
         return 0;
     const int global_experts = op.global_experts > 0 ? op.global_experts : op.experts;
     int top_k = op.top_k;
@@ -632,17 +737,14 @@ int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept 
         top_k = global_experts <= 128 ? 3 : 6;
     const int64_t avg_x16 =
         (static_cast<int64_t>(op.max_n) * top_k * 16) / static_cast<int64_t>(global_experts);
-    if (op.k > 1024) {
-        if (op.experts == global_experts)
-            return (op.max_n <= kSmallNLargeKMaxN && avg_x16 <= 24) ? 1 : 0;
-        if (op.experts * 2 == global_experts && op.max_n <= kSmallNTep2MaxN && avg_x16 <= 36)
-            return avg_x16 <= 14 ? 1 : 2;
-        return 0;
-    }
-    if (avg_x16 <= 48)
+    if (avg_x16 <= 56)
         return 1;
+    if (op.experts <= 48)
+        return avg_x16 <= 128 ? 2 : 0;
     if (avg_x16 <= 96)
         return 2;
+    if (avg_x16 <= 384)
+        return 3;
     return 0;
 }
 int32_t prepare_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, SglangErrorV1* err) {
@@ -651,15 +753,18 @@ int32_t prepare_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, Sglang
     CUtensorMap map{};
     if (!get_weight_tmap(op, map, err))
         return -1;
-    if (!ensure_smem_attr<8, 2, 2, 3>(op.device, err) ||
-        !ensure_smem_attr<16, 3, 1, 3>(op.device, err))
+    if (!ensure_smem_attr<8, 2, 2, 2, 3>(op.device, err) ||
+        !ensure_smem_attr<16, 3, 1, 2, 3>(op.device, err) ||
+        !ensure_smem_attr<56, 3, 1, 2, 3>(op.device, err))
         return -1;
     return 0;
 }
 int32_t launch_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, int32_t mode,
                               cudaStream_t stream, SglangErrorV1* err) {
     if (mode == 1)
-        return launch_small_n_impl<8, 2, 2, 3>(op, stream, err);
-    return launch_small_n_impl<16, 3, 1, 3>(op, stream, err);
+        return launch_small_n_impl<8, 2, 2, 2, 3>(op, stream, err);
+    if (mode == 2)
+        return launch_small_n_impl<16, 3, 1, 2, 3>(op, stream, err);
+    return launch_small_n_impl<56, 3, 1, 2, 3>(op, stream, err);
 }
 }

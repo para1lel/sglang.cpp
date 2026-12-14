@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 PIXI = Path("/data1/shared/dongwu.chen/.pixi/envs/default")
 ENGINE = ROOT / "packages/inference-engine"
 
 
-def test_dep_wave(tmp_path: Path) -> None:
+def _load_tools() -> ModuleType:
     spec = importlib.util.spec_from_file_location(
         "sglang_tool_process", ROOT / ".agents/checks/tool_process.py"
     )
@@ -16,7 +22,13 @@ def test_dep_wave(tmp_path: Path) -> None:
     assert spec.loader is not None
     tools = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tools)
-    binary = tmp_path / "dep_wave"
+    return tools
+
+
+@pytest.mark.parametrize("source_name", ["dep_wave.cpp", "dep_cadence.cpp"])
+def test_dep_wave(tmp_path: Path, source_name: str) -> None:
+    tools = _load_tools()
+    binary = tmp_path / Path(source_name).stem
     tools.run_executable(
         [
             PIXI / "bin/g++",
@@ -24,7 +36,7 @@ def test_dep_wave(tmp_path: Path) -> None:
             "-pthread",
             f"-I{ROOT}/core/include",
             f"-I{ENGINE}/include",
-            ENGINE / "tests/dep_wave.cpp",
+            ENGINE / "tests" / source_name,
             ENGINE / "src/dep_state.cpp",
             ENGINE / "src/dep_page_cache.cpp",
             f"-Wl,-rpath,{PIXI}/lib",

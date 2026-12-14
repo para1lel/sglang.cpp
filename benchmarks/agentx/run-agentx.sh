@@ -66,6 +66,7 @@ resolve_deepseek_topology() {
 default_client_cpus() {
     case $1 in
         tp2|tep2) printf '48-63' ;;
+        dep4) printf '48-79' ;;
         dep8) printf '32-47,80-95,128-143,176-191' ;;
         *) printf '84-95' ;;
     esac
@@ -75,6 +76,7 @@ default_topology_concurrency() {
     case $1 in
         tp2) printf '8' ;;
         tep2) printf '24' ;;
+        dep4) printf '256' ;;
         dep8) printf '512' ;;
         *) printf '64' ;;
     esac

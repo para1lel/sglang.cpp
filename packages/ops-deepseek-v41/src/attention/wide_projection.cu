@@ -205,6 +205,83 @@ __global__ void quantize(const uint2* in, uint32_t* out, uint8_t* sc, int2 sh) {
     if (idx % 8 == 0)
         sc[off] = static_cast<uint8_t>(exp);
 }
+__global__ void quantize_u4(const uint4* in, uint2* out, uint8_t* sc, int2 sh) {
+    const unsigned uidx = (blockIdx.x * blockDim.x) + threadIdx.x;
+    const auto idx = static_cast<int>(uidx);
+    const auto blk = static_cast<int>(uidx >> 2U);
+    const int row = blk / sh.y;
+    if (row >= pad_rows(sh.x))
+        return;
+    const int off = sc_off(row, blk % sh.y, sh.y);
+    if (row >= sh.x) {
+        if ((uidx & 3U) == 0U)
+            sc[off] = 0;
+        return;
+    }
+    const uint4 v = in[idx];
+    const float a0 = __uint_as_float(v.x << 16U);
+    const float a1 = __uint_as_float(v.x & 0xffff0000U);
+    const float a2 = __uint_as_float(v.y << 16U);
+    const float a3 = __uint_as_float(v.y & 0xffff0000U);
+    const float a4 = __uint_as_float(v.z << 16U);
+    const float a5 = __uint_as_float(v.z & 0xffff0000U);
+    const float a6 = __uint_as_float(v.w << 16U);
+    const float a7 = __uint_as_float(v.w & 0xffff0000U);
+    float m = fmaxf(fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+                    fmaxf(fmaxf(fabsf(a4), fabsf(a5)), fmaxf(fabsf(a6), fabsf(a7))));
+    const unsigned mask = 0xfU << (threadIdx.x & 28U);
+    m = fmaxf(m, __shfl_xor_sync(mask, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(mask, m, 1));
+    const auto exp =
+        ((__float_as_uint(fmaxf(m, 1.e-4F) * (1.0F / 448.0F)) + 0x007fffffU) & 0x7f800000U) >> 23U;
+    const float inv = exp == 255 ? 0.0F : __uint_as_float((254U - exp) << 23U);
+    const uint32_t lo = __nv_cvt_float2_to_fp8x2({a0 * inv, a1 * inv}, __NV_SATFINITE, __NV_E4M3) |
+                        (static_cast<unsigned>(__nv_cvt_float2_to_fp8x2({a2 * inv, a3 * inv},
+                                                                        __NV_SATFINITE, __NV_E4M3))
+                         << 16U);
+    const uint32_t hi = __nv_cvt_float2_to_fp8x2({a4 * inv, a5 * inv}, __NV_SATFINITE, __NV_E4M3) |
+                        (static_cast<unsigned>(__nv_cvt_float2_to_fp8x2({a6 * inv, a7 * inv},
+                                                                        __NV_SATFINITE, __NV_E4M3))
+                         << 16U);
+    out[idx] = make_uint2(lo, hi);
+    if ((uidx & 3U) == 0U)
+        sc[off] = static_cast<uint8_t>(exp);
+}
+struct WideTileChoice {
+    int tile_n;
+    bool is_1sm;
+};
+struct WideShape {
+    int m;
+    int n;
+    int g;
+    int32_t use_1sm;
+};
+WideTileChoice pick_wide_single(WideShape s) noexcept {
+    if (s.n <= 2048)
+        return {s.m <= 512 ? 64 : 128, s.m <= 24};
+    if (s.n >= 16384) {
+        if (s.m <= 128 || (s.m > 256 && s.m <= 384))
+            return {s.n >= 24576 ? 256 : 128, true};
+        return {s.n < 24576 && s.m <= 256 ? 128 : 256, false};
+    }
+    if (s.n <= 4096)
+        return {s.m <= 256 ? 64 : 128, false};
+    if (s.m <= 128)
+        return {64, true};
+    if (s.m > 256 && s.m <= 384)
+        return {128, true};
+    return {s.m <= 1024 || s.use_1sm != 0 ? 128 : 256, false};
+}
+WideTileChoice pick_wide_tile(WideShape s) noexcept {
+    if (s.g == 1)
+        return pick_wide_single(s);
+    if (s.m <= 128)
+        return {64, s.g > 4};
+    if (s.g <= 4 && s.m <= 256)
+        return {64, false};
+    return {s.m <= 512 || (s.g <= 4 && s.m <= 1024) ? 128 : 256, false};
+}
 }
 cudaError_t wide_swizzle_scales(const uint8_t* in, uint8_t* out, int32_t rows, int32_t cols,
                                 int32_t groups, int32_t weight, cudaStream_t s) {
@@ -212,6 +289,13 @@ cudaError_t wide_swizzle_scales(const uint8_t* in, uint8_t* out, int32_t rows, i
 }
 cudaError_t wide_pack_bf16(const void* in, uint8_t* out, uint8_t* sc, int32_t rows, int32_t cols,
                            cudaStream_t s) {
+    if ((reinterpret_cast<uintptr_t>(in) & 15U) == 0U &&
+        (reinterpret_cast<uintptr_t>(out) & 7U) == 0U && (cols % kScW) == 0) {
+        const auto n4 = static_cast<unsigned>(pad_rows(rows) * cols / 8);
+        quantize_u4<<<(n4 + kThr - 1) / kThr, kThr, 0, s>>>(
+            static_cast<const uint4*>(in), reinterpret_cast<uint2*>(out), sc, {rows, cols / kScW});
+        return cudaGetLastError();
+    }
     const auto n = static_cast<unsigned>(pad_rows(rows) * cols / 4);
     quantize<<<(n + kThr - 1) / kThr, kThr, 0, s>>>(
         static_cast<const uint2*>(in), reinterpret_cast<uint32_t*>(out), sc, {rows, cols / kScW});
@@ -222,11 +306,15 @@ int32_t wide_gemm(const SglangOpsDeepSeekWideProjV1* op, int32_t use_1sm, cudaSt
     if (op == nullptr)
         return set_err(err, "Missing wide projection request");
     try {
-        if (use_1sm == 0)
-            return launch(*op, s, err);
-        if (op->rows > 128 && op->w.cols >= 1536 && (op->groups > 2 || op->w.rows >= 4096))
-            return launch<cute::_128, false>(*op, s, err);
-        return launch<cute::_64, true>(*op, s, err);
+        const auto ch = pick_wide_tile({op->rows, op->w.rows, op->groups, use_1sm});
+        if (ch.tile_n == 64)
+            return ch.is_1sm ? launch<cute::_64, true>(*op, s, err)
+                             : launch<cute::_64, false>(*op, s, err);
+        if (ch.tile_n == 128)
+            return ch.is_1sm ? launch<cute::_128, true>(*op, s, err)
+                             : launch<cute::_128, false>(*op, s, err);
+        return ch.is_1sm ? launch<cute::_256, true>(*op, s, err)
+                         : launch<cute::_256, false>(*op, s, err);
     } catch (...) {
         return set_err(err, "Wide projection GEMM failed");
     }

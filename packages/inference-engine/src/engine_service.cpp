@@ -55,6 +55,8 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         Spec{"--dep-max-decode-debt", &o.dep.max_decode_debt, 0, 6},
         Spec{"--dep-max-prefill-hold", &o.dep.max_prefill_hold, 0, 6},
         Spec{"--dep-single-rank-heavy-debt", &o.dep.single_rank_heavy_debt, 0, 6},
+        Spec{"--dep-prefill-interval", &o.dep.prefill_interval, 0, 256},
+        Spec{"--dep-prefill-flush-cap", &o.dep.prefill_flush_cap, 0, 32768},
     };
     for (int i = 1; i < argc; ++i) {
         const Sv raw(argv[i]);
@@ -83,6 +85,7 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
                 o.dep.mtp_steps = v;
         }
     }
+    o.dep.max_waiting = o.dep_max_waiting;
     return o;
 }
 }

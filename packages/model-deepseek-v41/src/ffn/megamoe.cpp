@@ -28,7 +28,7 @@ constexpr std::array target_graph_buckets{
     0, 8, 16, 32, 48, 60, 64, 72, 84, 96, 144, 168, 192, 216, 240, 264, 288, 312, 336, 384,
 };
 constexpr std::array draft_graph_buckets{
-    0, 5, 10, 20, 40, 50, 60, 70, 80, 120, 160, 240, 320,
+    0, 5, 10, 20, 40, 50, 60, 70, 80, 120, 160, 180, 200, 240, 280, 320,
 };
 constexpr size_t up_elems(int inter) noexcept {
     return size_t{2} * static_cast<size_t>(inter) * hidden_width;
@@ -40,7 +40,7 @@ constexpr size_t scale_elems(int inter) noexcept {
     return (up_elems(inter) + down_elems(inter)) / scale_width;
 }
 constexpr int round_cap_for(ParallelConfig par) noexcept {
-    return par.dp >= 8 ? 6144 : capacity;
+    return par.dp >= 4 ? 16384 : capacity;
 }
 constexpr int tp_max_inter(int32_t tp) noexcept {
     return tp == 2 ? 1152 : 640;
@@ -206,11 +206,9 @@ struct GraphKeyHash {
             h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         };
         size_t h = 0;
-        mix(h, std::hash<const void*>{}(k.input));
-        mix(h, std::hash<const void*>{}(k.output));
-        mix(h, std::hash<const void*>{}(k.routing));
-        mix(h, std::hash<const void*>{}(k.logits));
-        mix(h, static_cast<size_t>(k.bucket));
+        mix(h, std::hash<const void*>{}(k.input)), mix(h, std::hash<const void*>{}(k.output)),
+            mix(h, std::hash<const void*>{}(k.routing)), mix(h, std::hash<const void*>{}(k.logits)),
+            mix(h, static_cast<size_t>(k.bucket));
         return h;
     }
 };
@@ -455,8 +453,9 @@ class MegaMoeWorkspace::State {
     template <int Experts, int TopK>
     void prepare_rank_capture(int rank, const LayerBinding& w, const FfnRank& r, int bucket) const {
         const DeviceGuard guard(r.device);
-        const int est_active =
-            (local_only() || parallel.dp == 1) ? std::max(1, bucket) : max_graph_rows * parallel.dp;
+        const int est_active = (local_only() || parallel.dp == 1)
+                                   ? std::max(1, bucket)
+                                   : (bucket > 0 ? bucket : max_graph_rows) * parallel.dp;
         const auto [rl1, rl2] = routed_ops<Experts, TopK>(rank, w, r.device, false, est_active);
         megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[rank], rl1);
         megamoe_detail::prepare_routed_grouped_gemm(*gemm_caches[rank], rl2);
@@ -488,8 +487,9 @@ class MegaMoeWorkspace::State {
             if (!prequantized)
                 check_cuda(cudaStreamWaitEvent(r.stream, buf.quant_done, 0));
         }
-        const int est_active =
-            (local_only() || parallel.dp == 1) ? std::max(1, bucket) : max_graph_rows * parallel.dp;
+        const int est_active = (local_only() || parallel.dp == 1)
+                                   ? std::max(1, bucket)
+                                   : (bucket > 0 ? bucket : max_graph_rows) * parallel.dp;
         launch_routed_rank<Experts, TopK>(rank, w, cap_r, peers, {true, -1}, false, est_active,
                                           true);
         if (!local_only())

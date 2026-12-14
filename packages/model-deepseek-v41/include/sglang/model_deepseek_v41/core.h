@@ -31,8 +31,8 @@ inline constexpr float rms_epsilon = 1e-20F;
 namespace detail {
 struct EngramHostTable;
 inline constexpr int32_t draft_layers = 3;
-inline constexpr std::array<int32_t, 15> kFusedBkts{
-    0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32, 48, 64,
+inline constexpr std::array<int32_t, 18> kFusedBkts{
+    0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32, 36, 40, 48, 56, 64,
 };
 inline constexpr std::array<int32_t, 12> kCtxBkts{
     8, 16, 24, 32, 48, 64, 96, 144, 192, 256, 320, 384,
@@ -114,6 +114,7 @@ class WeightStorage;
 struct MegaMoeWeights;
 struct RankWeights {
     const Matrix& at(std::string_view name) const;
+    const Matrix* find(std::string_view name) const noexcept;
     const MegaMoeWeights* packed_ffn(std::string_view layer) const noexcept;
     size_t bytes() const noexcept;
     int device() const noexcept;
@@ -208,12 +209,12 @@ void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* c
                float* scratch = nullptr);
 void finish_mhc(const void* out, void* res, const float* cur, int rows, cudaStream_t s);
 struct MhcPrenormBatch {
-    const void* residual;
-    const float* previous;
-    float* current;
-    void* input;
-    int rows;
-    cudaStream_t stream;
+    const void* residual = nullptr;
+    const float* previous = nullptr;
+    float* current = nullptr;
+    void* input = nullptr;
+    int rows = 0;
+    cudaStream_t stream = nullptr;
     float* scratch = nullptr;
 };
 struct MhcFp8Out {

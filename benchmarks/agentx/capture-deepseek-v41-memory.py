@@ -15,13 +15,13 @@ from urllib.request import ProxyHandler, build_opener
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-PROXY_CPUS = 2
+PROXY_CPUS = 4
 DEP8_RANKS = 8
 DEP8_PROXY_CPUS = 4
 CPU_ROOT = Path("/sys/devices/system/cpu")
 MAX_PORT = 65535
 DEFAULT_FRACTION = 0.92
-DEFAULT_CONCURRENCY = 64
+DEFAULT_CONCURRENCY = 256
 TOPOLOGY_SHAPES: dict[str, tuple[int, int, int]] = {
     "tp2": (2, 1, 1),
     "tep2": (2, 1, 2),

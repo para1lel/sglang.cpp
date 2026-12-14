@@ -116,6 +116,11 @@ struct TargetForwardPrep {
     bool all_fused = false;
     bool valid = false;
 };
+struct RankHandoff {
+    std::span<const std::array<int32_t, 4>> anchors;
+    std::span<const int32_t> extra_tokens;
+    std::span<const std::array<int32_t, 4>> extra_history;
+};
 struct TargetState {
     TargetState* next_retired = nullptr;
     const SglangGpuRuntimeV2* gpu{};
@@ -154,7 +159,7 @@ struct TargetState {
     void prepare_tp_attention(const TargetAttentionSpec& b, bool pure_graph);
     bool can_device_handoff() const noexcept;
     void forward_from_draft(std::span<DraftModel* const> drafts,
-                            std::span<const std::span<const std::array<int32_t, 4>>> a);
+                            std::span<const RankHandoff> handoffs);
     bool try_tp_attn_commit_graph(std::span<const int32_t> ends,
                                   cudaGraphExec_t extra_exec = nullptr);
     static bool try_rank_attn_commit_graph(TargetRankState& r, std::span<const int32_t> ends);

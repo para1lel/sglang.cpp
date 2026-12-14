@@ -199,12 +199,45 @@ WeightFormat weight_format(std::string_view dt, const std::string& name) {
         return WeightFormat::mxfp4;
     throw std::invalid_argument("Unsupported checkpoint dtype: " + name);
 }
+constexpr size_t kWkvRows = 512, kQaRows = 1280, kWkvQaRows = kWkvRows + kQaRows,
+                 kWkvData = kWkvRows * hidden_width, kWkvQaData = kWkvQaRows * hidden_width,
+                 kWkvSc = (kWkvRows / 32) * (hidden_width / 32),
+                 kWkvQaSc = (kWkvQaRows / 32) * (hidden_width / 32),
+                 kWkvQaSlot = kWkvQaData + kWkvQaSc,
+                 kMaxFusedSlots = target_layers + detail::draft_layers;
+struct FusedWkvQa {
+    int slot;
+    bool is_qa;
+};
+struct FusedWkvQaQuery {
+    std::string_view name;
+    int lid;
+    int32_t rows;
+    int32_t cols;
+    WeightFormat fmt;
+};
+std::optional<FusedWkvQa> fused_wkv_qa(FusedWkvQaQuery q) noexcept {
+    if (q.fmt != WeightFormat::mxfp8 || q.cols != hidden_width || q.lid < 0)
+        return {};
+    const bool draft = q.name.starts_with("mtp.");
+    if (!draft && !q.name.starts_with("layers."))
+        return {};
+    if (q.lid >= (draft ? detail::draft_layers : target_layers))
+        return {};
+    const int slot = (draft ? target_layers : 0) + q.lid;
+    if (q.name.ends_with(".attn.wkv.weight") && q.rows == as<int32_t>(kWkvRows))
+        return FusedWkvQa{slot, false};
+    if (q.name.ends_with(".attn.wq_a.weight") && q.rows == as<int32_t>(kQaRows))
+        return FusedWkvQa{slot, true};
+    return {};
+}
 struct Copy {
     std::string_view name, data, scales;
     size_t offset, scale_offset;
     int32_t rows, cols;
     WeightFormat format;
     std::optional<PackedExpertCopy> packed;
+    std::optional<FusedWkvQa> fused;
 };
 struct ShardTransfer {
     struct Transfer {
@@ -382,6 +415,13 @@ bool load_host_embedding(std::span<RankWeights> ranks, std::span<const int> devs
     }
     return false;
 }
+void check_packed_expert(const PackedExpertCopy& pk, int ex, const Tensor& w, int cols,
+                         WeightFormat fmt, const std::string& name) {
+    const bool dn = pk.projection == ExpertProjection::down;
+    if (fmt != (ex < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4) ||
+        w.rows != (dn ? hidden_width : 2304) || cols != (dn ? 2304 : hidden_width))
+        throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
+}
 void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string& name,
                  std::string_view payload, ParallelConfig par) {
     if (name.ends_with(".scale") && hdr.contains(name.substr(0, name.size() - 6) + ".weight"))
@@ -395,12 +435,9 @@ void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string
     const int exs = (name.starts_with("mtp.") ? 128 : 384) / par.ep;
     const int lid = parse_layer_idx(name);
     const auto pk0 = packed_expert(name, {ex, exs, par.ep, 2304, 2304});
-    if (pk0) {
-        const bool dn = pk0->projection == ExpertProjection::down;
-        if (fmt != (ex < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4) ||
-            w.rows != (dn ? hidden_width : 2304) || cols != (dn ? 2304 : hidden_width))
-            throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
-    }
+    if (pk0)
+        check_packed_expert(*pk0, ex, w, cols, fmt, name);
+    const auto fw = fused_wkv_qa({name, lid, w.rows, cols, fmt});
     const int owner = (ex < 0 || par.ep == 1) ? -1 : ex % par.ep;
     const int world = world_size(par);
     for (int r = 0; r < world; ++r) {
@@ -416,9 +453,34 @@ void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string
         const auto sl =
             pk ? shard_expert_slice(xfer, w, sc, data, scale_data, *pk, {ex, lid, r}, par)
                : shard_tensor_slice(xfer, name, w, sc, data, scale_data, {cols, r}, par);
-        const size_t off = pk ? 0 : alloc_off(plan.bytes, sl.d.size());
-        const size_t soff = pk ? 0 : alloc_off(plan.bytes, sl.s.size());
-        plan.tensors.emplace_back(name, sl.d, sl.s, off, soff, sl.rows, sl.cols, fmt, pk);
+        const bool special = pk.has_value() || fw.has_value();
+        const size_t off = special ? 0 : alloc_off(plan.bytes, sl.d.size());
+        const size_t soff = special ? 0 : alloc_off(plan.bytes, sl.s.size());
+        plan.tensors.emplace_back(name, sl.d, sl.s, off, soff, sl.rows, sl.cols, fmt, pk, fw);
+    }
+}
+template <typename Storage, typename Map>
+void upload_fused_wkv_qa(Storage& st, Map& tensors, const Copy& c, FusedWkvQa fw) {
+    if (st.fused_wkv_qa.data() == nullptr)
+        st.fused_wkv_qa.reserve(st.device, as<size_t>(st.fused_slots) * kWkvQaSlot),
+            st.bytes += st.fused_wkv_qa.size();
+    auto* fbase = st.fused_wkv_qa.bytes() + (as<size_t>(fw.slot) * kWkvQaSlot);
+    auto* fsbase = fbase + kWkvQaData;
+    auto* t = fw.is_qa ? fbase + kWkvData : fbase;
+    auto* s = fw.is_qa ? fsbase + kWkvSc : fsbase;
+    check_cuda(cudaMemcpy(t, c.data.data(), c.data.size(), cudaMemcpyHostToDevice));
+    check_cuda(cudaMemcpy(s, c.scales.data(), c.scales.size(), cudaMemcpyHostToDevice));
+    tensors.emplace(c.name, Matrix{t, s, c.rows, c.cols, c.format});
+    auto& mask = st.fused_mask[fw.slot];
+    if (mask |= as<uint8_t>(fw.is_qa ? 2U : 1U); mask == 3U) {
+        const auto pfx = c.name.substr(0, c.name.find(".attn."));
+        tensors.emplace(std::string(pfx) + ".attn.wkv_qa.weight", Matrix{
+                                                                      fbase,
+                                                                      fsbase,
+                                                                      as<int32_t>(kWkvQaRows),
+                                                                      hidden_width,
+                                                                      WeightFormat::mxfp8,
+                                                                  });
     }
 }
 template <typename Storage, typename Map>
@@ -438,6 +500,10 @@ void upload_rank_plan(Storage& st, Map& tensors, DeviceBuffer& staging,
                 st.bytes += bank->second.bytes();
             bank->second.upload(staging, c.packed->local_expert, c.packed->projection, c.data,
                                 c.scales);
+            continue;
+        }
+        if (c.fused) {
+            upload_fused_wkv_qa(st, tensors, c, *c.fused);
             continue;
         }
         if (base == nullptr)
@@ -657,15 +723,21 @@ void DecodeGraph::launch() const {
 }
 class WeightStorage {
   public:
-    int device = -1;
+    int device = -1, fused_slots = target_layers;
     size_t bytes = 0;
     std::vector<DeviceBuffer> slabs;
+    DeviceBuffer fused_wkv_qa;
+    std::array<uint8_t, kMaxFusedSlots> fused_mask{};
     std::map<std::string, MegaMoeWeights, std::less<>> packed;
 };
 const Matrix& RankWeights::at(std::string_view name) const {
     if (const auto it = tensors_.find(name); it != tensors_.end())
         return it->second;
     throw std::out_of_range("Missing checkpoint tensor: " + std::string(name));
+}
+const Matrix* RankWeights::find(std::string_view name) const noexcept {
+    const auto it = tensors_.find(name);
+    return it == tensors_.end() ? nullptr : &it->second;
 }
 const MegaMoeWeights* RankWeights::packed_ffn(std::string_view layer) const noexcept {
     const auto it = storage_->packed.find(layer);
@@ -798,7 +870,9 @@ Checkpoint::Checkpoint(const std::filesystem::path& dir, std::span<const int> de
         throw std::runtime_error("Initialize checkpoint identity");
     for (int r = 0; r < world; ++r)
         ranks_[r].storage_ = std::make_shared<WeightStorage>(),
-        ranks_[r].storage_->device = devs[r];
+        ranks_[r].storage_->device = devs[r],
+        ranks_[r].storage_->fused_slots =
+            load_draft ? target_layers + detail::draft_layers : target_layers;
     const auto active_ranks = std::span(ranks_).first(as<size_t>(world));
     for (const auto& [name, keys] : shards) {
         const auto [_, f] = map_file(dir / name);

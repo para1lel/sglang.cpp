@@ -57,8 +57,10 @@ struct DepEngine final : EngineService {
     std::optional<EngineProfile> prof;
     Sz prof_lim = 0;
     DepSteps step_buf;
+    DepWave wave_buf{detail::kDepRanks};
     std::vector<cache::DepPublishedPage> wave_new_buf;
     std::vector<Sz> wave_ends_buf;
+    std::vector<DepStagedOffload> offload_batch_buf;
     std::vector<DepOffloadDone> done_offloads_buf;
     std::vector<DepLoadDone> done_loads_buf;
     std::vector<std::shared_ptr<JobSignal>> wake_sigs;
@@ -373,6 +375,8 @@ struct DepEngine final : EngineService {
     }
     void admit(DepModel& m, int r) {
         auto& rk = ranks[r];
+        if (rk.staged_ready.empty() && rk.q.empty())
+            return;
         auto* const end = rk.lanes.begin() + opt.dep.max_lanes;
         auto* slot = std::find(rk.lanes.begin(), end, nullptr);
         while (!rk.staged_ready.empty() && slot != end) {
@@ -447,100 +451,116 @@ struct DepEngine final : EngineService {
             throw std::runtime_error("Invalid model DEP wave result");
     }
     void commit(DepModel& m, int r, const SglangModelDepLanePlanV2& ln, DepStep& res,
+                Clock::time_point wave_now, bool& notify_health,
                 std::vector<cache::DepPublishedPage>* wave_new, std::vector<Sz>* wave_ends) {
         auto& rk = ranks[r];
-        const auto j = rk.lanes[ln.lane];
+        auto& j = *rk.lanes[ln.lane];
         validate_commit(ln, res);
         auto& c = rk.cnt;
-        if (ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL && !j->health) {
+        if (ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL && !j.health) {
             const int rp = std::max(0, std::min(ln.end, ln.prefix_hit) - ln.begin);
             const int rows = ln.end - ln.begin;
             c.replay_rows += rp, c.fresh_rows += rows - rp, cnt.prompt_tokens += rows,
                 cnt.cache.prefill_tokens += rows,
-                cnt.prefill_requests += static_cast<U64>(ln.end == j->pend);
+                cnt.prefill_requests += static_cast<U64>(ln.end == j.pend);
         }
         c.verify_rows += res.output.mtp_verified_rows, c.draft_rows += res.draft_rows,
             c.accepted_draft_rows += res.output.mtp_accepted_tokens;
-        if (j->cancelled || j->aborted())
+        if (j.cancelled || j.aborted())
             return;
         const auto fin =
             res.overflow.finish_reason ? res.overflow.finish_reason : res.output.finish_reason;
         const int em = detail::dep_step_toks(res.output) + detail::dep_step_toks(res.overflow);
-        const auto& in = j->in;
+        const auto& in = j.in;
         if (res.output.sampling_failed || res.output.constraint_failed) {
+            const auto keep = rk.lanes[ln.lane];
             const auto err = res.output.sampling_failed
                                  ? std::make_exception_ptr(SamplingError{})
                                  : std::make_exception_ptr(ConstraintError{});
             if (in.abort_ctl)
                 in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
-            retire(m, r, *j), j->set_err(err, false);
+            retire(m, r, *keep), keep->set_err(err, false);
             return;
         }
         if (res.committed_end == ln.begin && !fin)
             throw std::runtime_error("Model DEP wave made no progress");
-        j->commit_position(res.committed_end), j->emitted += em;
-        publish_commit(rk, *j, res, wave_new, wave_ends);
+        j.commit_position(res.committed_end), j.emitted += em;
+        publish_commit(rk, j, res, wave_new, wave_ends);
         if (em != 0) {
-            rk.last_gen = Clock::now(), cnt.generation_tokens += j->health ? 0 : em;
-            if (rk.health_waiters > 0)
-                cv.notify_all();
+            rk.last_gen = wave_now, cnt.generation_tokens += j.health ? 0 : em;
+            notify_health |= rk.health_waiters > 0;
         }
         if (res.output.token || res.output.prompt_logprobs || res.output.label_logprobs) {
-            j->push_step_quiet(std::move(res));
-            if (wake_sigs.empty() || wake_sigs.back().get() != j->sig.get())
-                wake_sigs.push_back(j->sig);
+            j.push_step_quiet(std::move(res));
+            if (wake_sigs.empty() || wake_sigs.back().get() != j.sig.get())
+                wake_sigs.push_back(j.sig);
         }
         if (fin) {
+            const auto keep = rk.lanes[ln.lane];
             if (in.abort_ctl)
                 in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
-            retire(m, r, *j), j->set_fin(*fin, true);
+            retire(m, r, *keep), keep->set_fin(*fin, true);
         } else if (ln.phase == SGLANG_MODEL_DEP_PHASE_DECODE) {
-            rk.cache.trim(j->lease, detail::dep_pages_for(j->pos + 1));
+            rk.cache.trim(j.lease, detail::dep_pages_for(j.pos + 1));
         }
+    }
+    void commit_rank(DepModel& m, const SglangModelDepRankPlanV2& p, DepSteps& res,
+                     Clock::time_point wave_now, U64 ns, bool offload_on, bool& notify_health) {
+        auto& c = ranks[p.rank].cnt;
+        const bool tr = opt.config.trace_batches != 0;
+        const auto before = tr ? c.accepted_draft_rows : 0;
+        if (p.lane_count == 0)
+            ++c.dummy_waves, c.dummy_wave_ns += ns;
+        int rows = 0;
+        wave_new_buf.clear();
+        wave_ends_buf.clear();
+        auto* const new_ptr = offload_on ? &wave_new_buf : nullptr;
+        auto* const ends_ptr = offload_on ? &wave_ends_buf : nullptr;
+        for (const auto& ln : std::span(p.lanes, p.lane_count)) {
+            auto& r = res[p.rank][ln.lane];
+            commit(m, p.rank, ln, r, wave_now, notify_health, new_ptr, ends_ptr);
+            rows +=
+                ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL ? ln.end - ln.begin : 1 + r.draft_rows;
+            r = DepStep{};
+        }
+        if (offload_on && !wave_new_buf.empty())
+            lmcache->stage_offload_wave(p.rank, ranks[p.rank].cache, wave_new_buf, wave_ends_buf,
+                                        offload_batch_buf);
+        else if (offload_on)
+            lmcache->tick_offload_age_staged(p.rank, ranks[p.rank].cache, offload_batch_buf);
+        c.max_target_rows_observed = std::max(c.max_target_rows_observed, rows);
+        if (tr)
+            std::cerr << ("verification result wave=" + std::to_string(waves) +
+                          " rank=" + std::to_string(p.rank) + " accepted_draft_tokens=" +
+                          std::to_string(c.accepted_draft_rows - before) + '\n');
     }
     void run_wave(ULock& lk, DepModel& m, DepWave& w, DepSteps& res) {
         const auto t0 = Clock::now();
         const auto ep = prof_ep;
         lk.unlock(), m.advance(waves + 1, w.plans, dp_ranks, res), lk.lock();
-        const auto ns = detail::dep_ns_since(t0);
+        const auto wave_now = Clock::now();
+        const auto ns = static_cast<U64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(wave_now - t0).count());
         if (++waves; prof && prof_ep == ep && prof->steps.size() < prof_lim)
             prof->steps.push_back({ns, w.width, w.pre, w.dec, 0, 0});
-        const bool tr = opt.config.trace_batches != 0;
         const bool offload_on = lmcache && lmcache->active();
-        for (int idx = 0; idx < w.rank_count; ++idx) {
-            const auto& p = w.plans[idx];
-            auto& c = ranks[p.rank].cnt;
-            const auto before = tr ? c.accepted_draft_rows : 0;
-            if (p.lane_count == 0)
-                ++c.dummy_waves, c.dummy_wave_ns += ns;
-            int rows = 0;
-            wave_new_buf.clear();
-            wave_ends_buf.clear();
-            for (const auto& ln : std::span(p.lanes, p.lane_count)) {
-                auto& r = res[p.rank][ln.lane];
-                commit(m, p.rank, ln, r, offload_on ? &wave_new_buf : nullptr,
-                       offload_on ? &wave_ends_buf : nullptr);
-                rows += ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL ? ln.end - ln.begin
-                                                                   : 1 + r.draft_rows;
-                r = DepStep{};
-            }
-            if (offload_on) {
-                if (!wave_new_buf.empty())
-                    lmcache->submit_offload_wave(p.rank, ranks[p.rank].cache, wave_new_buf,
-                                                 wave_ends_buf);
-                else
-                    lmcache->tick_offload_age(p.rank, ranks[p.rank].cache);
-            }
-            c.max_target_rows_observed = std::max(c.max_target_rows_observed, rows);
-            if (tr)
-                std::cerr << ("verification result wave=" + std::to_string(waves) +
-                              " rank=" + std::to_string(p.rank) + " accepted_draft_tokens=" +
-                              std::to_string(c.accepted_draft_rows - before) + '\n');
-        }
-        notifier.notify_batch(wake_sigs);
+        bool notify_health = false;
+        offload_batch_buf.clear();
+        for (int idx = 0; idx < w.rank_count; ++idx)
+            commit_rank(m, w.plans[idx], res, wave_now, ns, offload_on, notify_health);
         all_waves += static_cast<U64>(std::all_of(w.rows.begin(), w.rows.begin() + w.rank_count,
                                                   [](int n) { return n > 0; }));
+        if (notify_health)
+            cv.notify_all();
         notify_idle();
+        if (!wake_sigs.empty() || !offload_batch_buf.empty()) {
+            const auto lm = lmcache;
+            lk.unlock();
+            notifier.notify_batch(wake_sigs);
+            if (lm && !offload_batch_buf.empty())
+                lm->dispatch_offload_batch(offload_batch_buf);
+            lk.lock();
+        }
     }
     void cancel_closing() {
         for (const auto& r : ranks) {
@@ -594,19 +614,19 @@ struct DepEngine final : EngineService {
             return false;
         for (int r = 0; r < dp_ranks; ++r)
             admit(m, r);
-        DepWave w(dp_ranks);
+        wave_buf.reset(dp_ranks);
         for (int r = 0; r < dp_ranks; ++r)
-            plan_rank(m, r, w);
+            plan_rank(m, r, wave_buf);
         int next_debt = decode_debt;
         int next_hold = pre_hold;
-        detail::dep_complete_plan(ranks, w, opt.dep, next_debt, next_hold);
-        if (w.width != 0)
-            run_wave(lk, m, w, step_buf);
+        detail::dep_complete_plan(ranks, wave_buf, opt.dep, next_debt, next_hold);
+        if (wave_buf.width != 0)
+            run_wave(lk, m, wave_buf, step_buf);
         else
             flush_pending_offloads();
         decode_debt = next_debt;
         pre_hold = next_hold;
-        if (w.width == 0 && !lmcache_wakeup &&
+        if (wave_buf.width == 0 && !lmcache_wakeup &&
             ((lmcache && !lmcache->is_idle()) || std::ranges::none_of(ranks, [](const auto& r) {
                  return !r.q.empty() && !r.active() && r.staging.empty();
              }))) {
@@ -664,6 +684,9 @@ struct DepEngine final : EngineService {
             } const lm_guard{this, lm, lk};
             started = true, cv.notify_all();
             wake_sigs.reserve(static_cast<Sz>(kMaxDepLanes) * static_cast<Sz>(dp_ranks));
+            wave_new_buf.reserve(64);
+            wave_ends_buf.reserve(kMaxDepLanes);
+            offload_batch_buf.reserve(static_cast<Sz>(dp_ranks) * 2);
             int decode_debt = 0;
             int pre_hold = 0;
             while (run_iteration(lk, m, decode_debt, pre_hold)) {

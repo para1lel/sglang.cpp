@@ -1,3 +1,4 @@
+#include "sglang/ops_deepseek_v41/detail/internal.h"
 #include "sglang/ops_deepseek_v41/detail/ops.h"
 #include <cooperative_groups.h>
 #include <cuda.h>
@@ -618,6 +619,7 @@ __global__ void bf16_skinny_linear_kernel(const bf16* in, Matrix w, void* out, i
     if (lane == 0)
         store_scalar(out, (as<i64t>(row) * w.rows) + col, out_t, acc);
 }
+int sm100_count();
 cudaError_t launch_linear(const void* in, Matrix w, void* out, i32t n, Scalar in_t, i32t grps,
                           Scalar out_t, cudaStream_t s) {
     if (n == 0)
@@ -630,6 +632,9 @@ cudaError_t launch_linear(const void* in, Matrix w, void* out, i32t n, Scalar in
     const i32t cols = w.rows / grps;
     if (grps == 1 && w.format == WeightFormat::bf16 && w.rows <= 64 && w.cols % 8 == 0 &&
         uptr(in) % 16 == 0 && uptr(w.data) % 16 == 0) {
+        if (n >= 128 && w.cols >= 512 && w.cols % 64 == 0 &&
+            (out_t == Scalar::bf16 || out_t == Scalar::fp32) && sm100_count() != 0)
+            return detail::launch_bf16_skinny_mma(in, w, out, n, out_t, s);
         bf16_skinny_linear_kernel<<<dim3(n, ((w.rows - 1) / 8) + 1), 256, 0, s>>>(
             static_cast<const bf16*>(in), w, out, n, out_t);
         return cudaGetLastError();

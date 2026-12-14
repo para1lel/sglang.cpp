@@ -176,6 +176,14 @@ template <class F> void par_ranks(const RankLaunchPool* pool, int world, const F
     RankLaunchPool::dispatch(
         pool, world, [](int r, const void* p) { (*static_cast<const F*>(p))(r); }, &fn);
 }
+void copy_extra_handoff(const TargetRankState& sr, const uint8_t* stg_tok, const uint8_t* stg_hist,
+                        i32 row_off, i32 extra, cudaStream_t s) {
+    if (extra <= 0)
+        return;
+    copy_h2d(sr.work.ids_ptr() + row_off, as<sz>(extra) * 4, stg_tok, s);
+    copy_h2d(sr.work.hist_ptr() + (as<sz>(row_off) * engram_lookbacks),
+             as<sz>(extra) * engram_lookbacks * 4, stg_hist, s);
+}
 }
 void TargetState::query_mnnvl_handles() {
     mnnvl = {};
@@ -568,83 +576,106 @@ bool TargetState::can_device_handoff() const noexcept {
                (prep.ret_dec[0] ? prep.tp_bkt->graph_ret.exec : prep.tp_bkt->graph.exec) != nullptr;
     return true;
 }
-void TargetState::forward_from_draft(std::span<DraftModel* const> drafts,
-                                     std::span<const std::span<const std::array<i32, 4>>> anchors) {
-    const auto p = std::exchange(prep, {});
+static void forward_from_draft_tp(TargetState& st, const TargetForwardPrep& p,
+                                  const DraftModel* draft0, const RankHandoff& ho) {
     constexpr i32 kVer = draft_block_size + 1;
-    if (parallel.tp > 1) {
-        auto& r0 = *ranks[0];
-        const i32 lanes = as<i32>(anchors[0].size());
-        const i32 n_rows = lanes * kVer;
-        const i32 pad = p.brows[0];
-        const auto& rec = p.ret_dec[0] ? p.tp_bkt->graph_ret : p.tp_bkt->graph;
-        DraftHandoff h{};
-        h.draft_tokens = drafts[0]->proposal_tokens_device();
-        h.hist_off = r0.work.hist_off, h.lanes = lanes, h.padded_rows = pad,
-        h.num_dsts = world_size;
-        for (int r = 0; r < world_size; ++r) {
-            ranks[r]->rows = n_rows, ranks[r]->has_img = false;
-            h.dst_tok_hist[r] = ranks[r]->work.tok_hist.data();
-            mega_ffn->set_req_rows(r, ranks[r]->stream.get(), n_rows);
-        }
-        for (int r = 1; r < world_size; ++r) {
-            const DeviceGuard gr(ranks[r]->dev);
-            ck(cudaEventRecord(ranks[r]->ev_sync, ranks[r]->stream.get()));
-            const DeviceGuard g0(r0.dev);
-            ck(cudaStreamWaitEvent(r0.stream.get(), ranks[r]->ev_sync, 0));
-        }
+    auto& r0 = *st.ranks[0];
+    const i32 lanes = as<i32>(ho.anchors.size());
+    const i32 extra = as<i32>(ho.extra_tokens.size());
+    const i32 n_rows = (lanes * kVer) + extra;
+    const auto& rec = p.ret_dec[0] ? p.tp_bkt->graph_ret : p.tp_bkt->graph;
+    DraftHandoff h{};
+    h.draft_tokens = lanes > 0 ? draft0->proposal_tokens_device() : nullptr;
+    h.hist_off = r0.work.hist_off, h.lanes = lanes, h.padded_rows = p.brows[0],
+    h.num_dsts = st.world_size;
+    for (int r = 0; r < st.world_size; ++r) {
+        st.ranks[r]->rows = n_rows, st.ranks[r]->has_img = false;
+        h.dst_tok_hist[r] = st.ranks[r]->work.tok_hist.data();
+        st.mega_ffn->set_req_rows(r, st.ranks[r]->stream.get(), n_rows);
+    }
+    for (int r = 1; r < st.world_size; ++r) {
+        const DeviceGuard gr(st.ranks[r]->dev);
+        ck(cudaEventRecord(st.ranks[r]->ev_sync, st.ranks[r]->stream.get()));
         const DeviceGuard g0(r0.dev);
-        const sz ab = anchors[0].size_bytes();
+        ck(cudaStreamWaitEvent(r0.stream.get(), st.ranks[r]->ev_sync, 0));
+    }
+    const DeviceGuard g0(r0.dev);
+    const sz ab = ho.anchors.size_bytes();
+    const sz tb = ho.extra_tokens.size_bytes();
+    const sz hb = ho.extra_history.size_bytes();
+    uint8_t* stg = ab + tb + hb > 0 ? r0.tok_staging.acquire({r0.dev, ab + tb + hb}) : nullptr;
+    if (ab > 0) {
+        r0.handoff_anc.reserve(r0.dev, ab), std::memcpy(stg, ho.anchors.data(), ab);
+        copy_h2d(r0.handoff_anc.data(), ab, stg, r0.stream.get());
+        h.anchors4 = ptr<i32>(r0.handoff_anc);
+    }
+    if (extra > 0)
+        std::memcpy(stg + ab, ho.extra_tokens.data(), tb),
+            std::memcpy(stg + ab + tb, ho.extra_history.data(), hb);
+    ck(draft_handoff_tokens(h, r0.stream.get()));
+    for (int r = 0; r < st.world_size; ++r)
+        copy_extra_handoff(*st.ranks[r], stg + ab, stg + ab + tb, lanes * kVer, extra,
+                           r0.stream.get());
+    if (stg != nullptr)
+        r0.tok_staging.record(r0.dev, r0.stream.get());
+    ck(cudaGraphLaunch(rec.exec.get(), r0.stream.get()));
+    ck(cudaEventRecord(r0.ev_done, r0.stream.get()));
+    for (int r = 1; r < st.world_size; ++r) {
+        const DeviceGuard gr(st.ranks[r]->dev);
+        ck(cudaStreamWaitEvent(st.ranks[r]->stream.get(), r0.ev_done, 0));
+    }
+    if (rec.ar_total > 0) {
+        const std::array<int64_t, 3> args{p.tp_bkt->rows, rec.ar_total, rec.ar_twoshot};
+        SglangErrorV1 err{};
+        if (st.gpu->control(st.gpu_ctx, st.group, SGLANG_GPU_CTRL_RECORD_REPLAY, args.data(),
+                            args.size(), nullptr, nullptr, nullptr, &err) != 0)
+            throw std::runtime_error(err.message);
+    }
+}
+static void forward_from_draft_dp_rank(TargetState& st, const TargetForwardPrep& p, int r,
+                                       const DraftModel* draft, const RankHandoff& ho) {
+    constexpr i32 kVer = draft_block_size + 1;
+    auto& sr = *st.ranks[r];
+    const i32 lanes = as<i32>(ho.anchors.size());
+    const i32 extra = as<i32>(ho.extra_tokens.size());
+    sr.rows = (lanes * kVer) + extra, sr.has_img = false;
+    st.mega_ffn->set_req_rows(r, sr.stream.get(), sr.rows);
+    if (sr.rows > 0) {
+        const DeviceGuard g(sr.dev);
+        const sz ab = ho.anchors.size_bytes();
+        const sz tb = ho.extra_tokens.size_bytes();
+        const sz hb = ho.extra_history.size_bytes();
+        auto* stg = sr.tok_staging.acquire({sr.dev, ab + tb + hb});
+        DraftHandoff h{};
         if (ab > 0) {
-            r0.handoff_anc.reserve(r0.dev, ab);
-            auto* stg = r0.tok_staging.acquire({r0.dev, ab});
-            std::memcpy(stg, anchors[0].data(), ab);
-            copy_h2d(r0.handoff_anc.data(), ab, stg, r0.stream.get());
-            r0.tok_staging.record(r0.dev, r0.stream.get());
-            h.anchors4 = ptr<i32>(r0.handoff_anc);
+            sr.handoff_anc.reserve(sr.dev, ab), std::memcpy(stg, ho.anchors.data(), ab);
+            copy_h2d(sr.handoff_anc.data(), ab, stg, sr.stream.get());
+            h.anchors4 = ptr<i32>(sr.handoff_anc);
+            h.draft_tokens = draft->proposal_tokens_device();
         }
-        ck(draft_handoff_tokens(h, r0.stream.get()));
-        ck(cudaGraphLaunch(rec.exec.get(), r0.stream.get()));
-        ck(cudaEventRecord(r0.ev_done, r0.stream.get()));
-        for (int r = 1; r < world_size; ++r) {
-            const DeviceGuard gr(ranks[r]->dev);
-            ck(cudaStreamWaitEvent(ranks[r]->stream.get(), r0.ev_done, 0));
-        }
-        if (rec.ar_total > 0) {
-            const std::array<int64_t, 3> args{p.tp_bkt->rows, rec.ar_total, rec.ar_twoshot};
-            SglangErrorV1 err{};
-            if (gpu->control(gpu_ctx, group, SGLANG_GPU_CTRL_RECORD_REPLAY, args.data(),
-                             args.size(), nullptr, nullptr, nullptr, &err) != 0)
-                throw std::runtime_error(err.message);
-        }
+        if (extra > 0)
+            std::memcpy(stg + ab, ho.extra_tokens.data(), tb),
+                std::memcpy(stg + ab + tb, ho.extra_history.data(), hb);
+        h.dst_tok_hist[0] = sr.work.tok_hist.data(), h.hist_off = sr.work.hist_off, h.lanes = lanes,
+        h.padded_rows = p.brows[r], h.num_dsts = 1;
+        ck(draft_handoff_tokens(h, sr.stream.get()));
+        copy_extra_handoff(sr, stg + ab, stg + ab + tb, lanes * kVer, extra, sr.stream.get());
+        sr.tok_staging.record(sr.dev, sr.stream.get());
+    }
+    const DecodeGraph* g = p.bkts[r] == nullptr
+                               ? sr.empty_graph.get()
+                               : (p.ret_dec[r] ? p.bkts[r]->graph_ret : p.bkts[r]->graph).get();
+    g->launch();
+}
+void TargetState::forward_from_draft(std::span<DraftModel* const> drafts,
+                                     std::span<const RankHandoff> handoffs) {
+    const auto p = std::exchange(prep, {});
+    if (parallel.tp > 1) {
+        forward_from_draft_tp(*this, p, drafts[0], handoffs[0]);
         return;
     }
-    par_ranks(pool.get(), world_size, [&](int r) {
-        auto& sr = *ranks[r];
-        const i32 lanes = as<i32>(anchors[r].size());
-        sr.rows = lanes * kVer, sr.has_img = false;
-        mega_ffn->set_req_rows(r, sr.stream.get(), sr.rows);
-        if (lanes > 0) {
-            const DeviceGuard g(sr.dev);
-            const sz ab = anchors[r].size_bytes();
-            sr.handoff_anc.reserve(sr.dev, ab);
-            auto* stg = sr.tok_staging.acquire({sr.dev, ab});
-            std::memcpy(stg, anchors[r].data(), ab);
-            copy_h2d(sr.handoff_anc.data(), ab, stg, sr.stream.get());
-            sr.tok_staging.record(sr.dev, sr.stream.get());
-            DraftHandoff h{};
-            h.anchors4 = ptr<i32>(sr.handoff_anc);
-            h.draft_tokens = drafts[r]->proposal_tokens_device();
-            h.dst_tok_hist[0] = sr.work.tok_hist.data();
-            h.hist_off = sr.work.hist_off, h.lanes = lanes, h.padded_rows = p.brows[r],
-            h.num_dsts = 1;
-            ck(draft_handoff_tokens(h, sr.stream.get()));
-        }
-        const DecodeGraph* g = p.bkts[r] == nullptr
-                                   ? sr.empty_graph.get()
-                                   : (p.ret_dec[r] ? p.bkts[r]->graph_ret : p.bkts[r]->graph).get();
-        g->launch();
-    });
+    par_ranks(pool.get(), world_size,
+              [&](int r) { forward_from_draft_dp_rank(*this, p, r, drafts[r], handoffs[r]); });
 }
 bool TargetState::try_tp_attn_commit_graph(std::span<const i32> ends, cudaGraphExec_t extra_exec) {
     const auto& r0 = *ranks[0];

@@ -532,10 +532,11 @@ initReport();
 """
 
 
-def render_html(payload: dict[str, Any]) -> str:
+def render_html(payload: dict[str, Any], subtitle: str | None = None) -> str:
     safe_title = html.escape(str(payload["title"]))
     run_count = len(payload["runs"])
     date_str = html.escape(str(payload["date"]))
+    meta_sub = html.escape(subtitle) if subtitle else f"{run_count} 个配置数据点 · {date_str}"
     data_json = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).replace("</", "<\\/")
@@ -551,7 +552,7 @@ def render_html(payload: dict[str, Any]) -> str:
 <div class="page">
   <header class="topbar">
     <h1 class="title">{safe_title}</h1>
-    <div class="meta-sub">{run_count} 个配置数据点 · {date_str}</div>
+    <div class="meta-sub">{meta_sub}</div>
   </header>
   <div class="controls-row">
     <select id="sort-select" class="sort-select" aria-label="排序方式">

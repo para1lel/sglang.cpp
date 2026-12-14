@@ -57,6 +57,10 @@ struct DepEngine final : EngineService {
     std::optional<EngineProfile> prof;
     Sz prof_lim = 0;
     DepSteps step_buf;
+    std::vector<cache::DepPublishedPage> wave_new_buf;
+    std::vector<Sz> wave_ends_buf;
+    std::vector<DepOffloadDone> done_offloads_buf;
+    std::vector<DepLoadDone> done_loads_buf;
     std::vector<std::shared_ptr<JobSignal>> wake_sigs;
     detail::StepNotifier notifier;
     std::jthread worker;
@@ -214,18 +218,22 @@ struct DepEngine final : EngineService {
     }
     void drain_lmcache() {
         lmcache_wakeup = false;
-        if (!lmcache)
+        if (!lmcache || !lmcache->has_completions())
             return;
-        std::vector<DepOffloadDone> offloads;
-        std::vector<DepLoadDone> loads;
-        lmcache->drain_completions(offloads, loads);
-        for (const auto& d : offloads)
+        lmcache->drain_completions(done_offloads_buf, done_loads_buf);
+        for (const auto& d : done_offloads_buf)
             for (const int32_t leaf : d.pin_leaves)
                 ranks[static_cast<Sz>(d.rank)].cache.unpin_chain(leaf);
-        for (auto& ld : loads)
+        for (auto& ld : done_loads_buf)
             handle_completed_load(ld);
-        if (!offloads.empty() || !loads.empty())
+        if (!done_offloads_buf.empty() || !done_loads_buf.empty())
             notify_idle();
+    }
+    void flush_pending_offloads() {
+        if (!lmcache || !lmcache->active())
+            return;
+        for (int r = 0; r < dp_ranks; ++r)
+            lmcache->flush_offload_rank(r, ranks[static_cast<Sz>(r)].cache);
     }
     DepRank& request_rank(int rank) {
         if (dp_ranks == 1 && rank == -1)
@@ -506,18 +514,23 @@ struct DepEngine final : EngineService {
             if (p.lane_count == 0)
                 ++c.dummy_waves, c.dummy_wave_ns += ns;
             int rows = 0;
-            std::vector<cache::DepPublishedPage> wave_new;
-            std::vector<Sz> wave_ends;
+            wave_new_buf.clear();
+            wave_ends_buf.clear();
             for (const auto& ln : std::span(p.lanes, p.lane_count)) {
                 auto& r = res[p.rank][ln.lane];
-                commit(m, p.rank, ln, r, offload_on ? &wave_new : nullptr,
-                       offload_on ? &wave_ends : nullptr);
+                commit(m, p.rank, ln, r, offload_on ? &wave_new_buf : nullptr,
+                       offload_on ? &wave_ends_buf : nullptr);
                 rows += ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL ? ln.end - ln.begin
                                                                    : 1 + r.draft_rows;
                 r = DepStep{};
             }
-            if (offload_on && !wave_new.empty())
-                lmcache->submit_offload_wave(p.rank, ranks[p.rank].cache, wave_new, wave_ends);
+            if (offload_on) {
+                if (!wave_new_buf.empty())
+                    lmcache->submit_offload_wave(p.rank, ranks[p.rank].cache, wave_new_buf,
+                                                 wave_ends_buf);
+                else
+                    lmcache->tick_offload_age(p.rank, ranks[p.rank].cache);
+            }
             c.max_target_rows_observed = std::max(c.max_target_rows_observed, rows);
             if (tr)
                 std::cerr << ("verification result wave=" + std::to_string(waves) +
@@ -589,6 +602,8 @@ struct DepEngine final : EngineService {
         detail::dep_complete_plan(ranks, w, opt.dep, next_debt, next_hold);
         if (w.width != 0)
             run_wave(lk, m, w, step_buf);
+        else
+            flush_pending_offloads();
         decode_debt = next_debt;
         pre_hold = next_hold;
         if (w.width == 0 && !lmcache_wakeup &&
@@ -631,8 +646,12 @@ struct DepEngine final : EngineService {
                 ~LmGuard() {
                     if (!lm)
                         return;
-                    if (lk.owns_lock())
+                    if (lk.owns_lock()) {
+                        for (int r = 0;
+                             r < eng->dp_ranks && r < static_cast<int>(eng->ranks.size()); ++r)
+                            lm->discard_pending_offloads(r, eng->ranks[static_cast<Sz>(r)].cache);
                         lk.unlock();
+                    }
                     lm->shutdown();
                     lk.lock();
                     eng->drain_lmcache();

@@ -7,6 +7,7 @@
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.deepseek_v41"
 #define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
 #define SGLANG_OPS_DEEPSEEK_V41_ABI_V4 UINT32_C(4)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V5 UINT32_C(5)
 #ifdef __cplusplus
     #define SGLANG_OPS_DS_VOID
 #else
@@ -25,6 +26,7 @@ typedef struct SglangOpsDeepSeekIndexPlanV1 SglangOpsDeepSeekIndexPlanV1;
 typedef struct SglangOpsDeepSeekBf16ProjectionV1 SglangOpsDeepSeekBf16ProjectionV1;
 typedef struct SglangOpsDeepSeekWideProjV1 SglangOpsDeepSeekWideProjV1;
 typedef struct SglangOpsDeepSeekMhcShiftedV1 SglangOpsDeepSeekMhcShiftedV1;
+typedef struct SglangOpsDeepSeekMhcFp8OutV1 SglangOpsDeepSeekMhcFp8OutV1;
 typedef struct SglangOpsDeepSeekArPeersV1 SglangOpsDeepSeekArPeersV1;
 typedef struct SglangOpsDeepSeekOrdinarySampleV1 SglangOpsDeepSeekOrdinarySampleV1;
 typedef struct SglangOpsDeepSeekOrdinarySamplingV1 SglangOpsDeepSeekOrdinarySamplingV1;
@@ -213,6 +215,12 @@ struct SglangOpsDeepSeekMhcShiftedV1 {
     const void* branch_out;
     void* post_out;
     int32_t rows;
+};
+struct SglangOpsDeepSeekMhcFp8OutV1 {
+    uint8_t* values;
+    uint8_t* row_scales;
+    uint8_t* swizzled_scales;
+    const int32_t* req_rows;
 };
 struct SglangOpsDeepSeekArPeersV1 {
     uint64_t uc_ptrs[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
@@ -629,6 +637,9 @@ struct SglangOpsDeepSeekMhcV1 {
     int32_t (*mhc_shifted_supported)(int32_t rows);
     cudaError_t (*mhc_launch_shifted)(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
                                       cudaStream_t s);
+    cudaError_t (*mhc_launch_shifted_fp8)(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                          const SglangOpsDeepSeekMhcFp8OutV1* fp8,
+                                          int32_t with_post, cudaStream_t s);
     int32_t (*mhc_ar_shifted_supported)(int32_t rows);
     cudaError_t (*mhc_launch_ar_shifted)(const SglangOpsDeepSeekMhcShiftedV1* req,
                                          const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s);

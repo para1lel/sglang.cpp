@@ -18,7 +18,7 @@ struct WideProjectionBatch {
     cudaStream_t stream;
 };
 struct WideAttentionWeights {
-    Matrix query_a, query_b, window_kv, output_a, output_b;
+    Matrix query_a, query_b, window_kv, output_a, output_b, index_query;
 };
 struct WideProjectionConfig {
     int device = 0;
@@ -30,7 +30,10 @@ struct WideAttentionProjection {
     bool prepared() const noexcept;
     void prepare(std::span<WideAttentionWeights> w, cudaStream_t s);
     void reserve();
+    MhcFp8Out fp8_stage() const noexcept;
     void project(Matrix w, const WideProjectionBatch& b) const;
+    void project_prequant(Matrix w, const WideProjectionBatch& b) const;
+    void project_prequant_1sm(Matrix w, const WideProjectionBatch& b) const;
     bool try_project_1sm(Matrix w, const WideProjectionBatch& b) const;
     bool try_project_output_1sm(const WideAttentionWeights& w, const uint8_t* sc,
                                 const WideProjectionBatch& b) const;
@@ -156,6 +159,7 @@ struct TargetAttention {
     struct ForwardIO {
         const void* input = nullptr;
         void* output = nullptr;
+        bool prequant = false;
     };
     void forward_layer(int32_t l, ForwardIO io, cudaStream_t s, bool ret);
     void commit(std::span<const int32_t> ends, cudaStream_t s);

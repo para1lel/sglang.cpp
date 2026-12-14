@@ -34,7 +34,9 @@ inline constexpr int32_t draft_layers = 3;
 inline constexpr std::array<int32_t, 15> kFusedBkts{
     0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32, 48, 64,
 };
-inline constexpr std::array<int32_t, 10> kCtxBkts{8, 16, 24, 32, 48, 64, 96, 144, 256, 384};
+inline constexpr std::array<int32_t, 12> kCtxBkts{
+    8, 16, 24, 32, 48, 64, 96, 144, 192, 256, 320, 384,
+};
 struct DraftMetaLayout {
     size_t act, dr, an, pos, sp, ho, total;
 };
@@ -214,8 +216,17 @@ struct MhcPrenormBatch {
     cudaStream_t stream;
     float* scratch = nullptr;
 };
+struct MhcFp8Out {
+    uint8_t* values = nullptr;
+    uint8_t* row_scales = nullptr;
+    uint8_t* swizzled_scales = nullptr;
+    const int32_t* req_rows = nullptr;
+};
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b);
+bool mhc_shifted_fp8(const MhcWeights& w, const MhcPrenormBatch& b, MhcFp8Out fp8);
 bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post);
+bool mhc_shifted_post_fp8(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
+                          MhcFp8Out fp8);
 bool mhc_ar_shifted_supported(int rows) noexcept;
 bool mhc_ar_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
                          const SglangGpuMnnvlHandlesV2& ar, int rank);
@@ -279,7 +290,9 @@ struct MegaMoeWorkspace {
     void prepare_capture(int l, int rank, const FfnRank& r,
                          MegaMoePass pass = MegaMoePass::target) const;
     void enqueue_rank_capture(int l, int rank, const FfnRank& r,
-                              MegaMoePass pass = MegaMoePass::target) const;
+                              MegaMoePass pass = MegaMoePass::target,
+                              bool prequantized = false) const;
+    MhcFp8Out fp8_stage(int rank) const noexcept;
     void set_req_rows(int rank, cudaStream_t stream, int rows) const;
     void set_launch_pool(const RankLaunchPool* pool) const noexcept;
     static void reserve_routes(const FfnRank& r);

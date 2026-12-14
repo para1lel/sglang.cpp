@@ -82,19 +82,22 @@ void project_prefill(const TargetAttention& s, Matrix ord, const WideProjectionB
                      Matrix pk) {
     if (s.wide_projection.enabled(s.plan.rows()) && b.rows >= kWideMin)
         s.wide_projection.project(pk, b);
-    else if (!s.padded_decode && b.rows >= 17 && s.wide_projection.try_project_1sm(pk, b))
+    else if (b.rows >= 17 && s.wide_projection.try_project_1sm(pk, b))
         return;
     else
         ck(project_mxfp8(s, b.input, ord, b.output, b.rows, b.stream));
 }
 void build_window(TargetAttention& s, int32_t layer, const AttentionPlan& b, const void* in,
-                  cudaStream_t st, void* query = nullptr) {
+                  cudaStream_t st, void* query = nullptr, bool prequant = false) {
     const auto& w = s.layers[layer];
     const auto n = b.rows();
     const auto tile = b.retained_rows.empty() ? attention_projection_tile_rows(n) : kTile;
     auto* kv = s.work.attended.bytes();
     auto* pk = s.work.window.bytes();
-    if (query != nullptr) {
+    if (query != nullptr && prequant) {
+        s.wide_projection.project_prequant_1sm(s.wide_weights[layer].window_kv, {in, kv, n, st});
+        s.wide_projection.project_prequant_1sm(s.wide_weights[layer].query_a, {in, query, n, st});
+    } else if (query != nullptr) {
         ck(linear_pair_mxfp8(in, {w.query_a, query}, {w.window_kv, kv}, n,
                              s.work.projection_packed.bytes(), s.work.projection_scales.bytes(),
                              st));
@@ -187,16 +190,29 @@ AttRecs make_records(const TargetAttention& s, const AttLayer& att, int32_t row)
     }
     return {c, s.query_spans(att.layer, ratio).data() + row, sel};
 }
-void select_records(TargetAttention& s, const AttLayer& att, const AttTile& b, cudaStream_t st) {
+bool project_index_query(const TargetAttention& s, int32_t layer, const AttTile& b, void* q,
+                         cudaStream_t st) {
+    const auto& wi = s.wide_weights[layer].index_query;
+    if (wi.data != nullptr && wi.format == WeightFormat::mxfp8) {
+        if (s.wide_projection.enabled(s.plan.rows()) && b.count >= kWideMin)
+            return s.wide_projection.project(wi, {b.qrank, q, b.count, st}), true;
+        if (b.count >= 17 && s.wide_projection.try_project_1sm(wi, {b.qrank, q, b.count, st}))
+            return true;
+    }
+    const auto& w = s.layers[layer];
+    ck(s.plan.rows() >= kMinP
+           ? project_mxfp8(s, b.qrank, w.index_query, q, b.count, st)
+           : linear(b.qrank, w.index_query, q, b.count, Scalar::bf16, Scalar::bf16, st));
+    return false;
+}
+bool select_records(TargetAttention& s, const AttLayer& att, const AttTile& b, cudaStream_t st) {
     const auto& w = s.layers[att.layer];
     const auto& qb = s.queries(att.layer);
     const auto& o = s.owners[att.owner];
     void* q = s.work.index_vectors.data();
     auto* hw = s.work.index_weights.bytes();
     auto* qs = s.work.index_queries.bytes();
-    ck(s.plan.rows() >= kMinP
-           ? project_mxfp8(s, b.qrank, w.index_query, q, b.count, st)
-           : linear(b.qrank, w.index_query, q, b.count, Scalar::bf16, Scalar::bf16, st));
+    const bool used_wide = project_index_query(s, att.layer, b, q, st);
     ck(rope(q, s.frequencies(att.owner), qb.positions.data() + b.row, b.count, index_heads,
             index_width, rotary_width, false, st));
     ck(pack(q, nullptr, qs, b.count * index_heads, CacheFormat::index_mxfp4, st));
@@ -241,6 +257,7 @@ void select_records(TargetAttention& s, const AttLayer& att, const AttTile& b, c
         if (i += lim; cand && b.row + i == rng->end)
             ++rng;
     }
+    return used_wide;
 }
 void* fused_kv_ptr(const TargetAttention& s, const FusedPrefillRun& run, int32_t r) noexcept {
     return r == 1 && run.scratch_offset != 0 ? s.tile_scratch.bytes() + run.scratch_offset
@@ -337,15 +354,18 @@ void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTi
 }
 void prepare_tile_queries(TargetAttention& s, const AttLayer& att, const AttTile& b,
                           cudaStream_t st) {
+    bool qrank_preq = false;
     if (att.top_k != 0 && indexes_at(att.layer))
         for (int32_t i = 0; i < b.count; i += kTile) {
             const auto off = sz(i) * bf16_bytes;
-            select_records(s, att,
-                           AttTile(as<const uint8_t*>(b.input) + (off * hidden_width), b.output,
-                                   b.row + i, std::min(kTile, b.count - i),
-                                   as<const uint8_t*>(b.qrank) + (off * query_rank), b.pquery,
-                                   b.retained),
-                           st);
+            const bool uw = select_records(
+                s, att,
+                AttTile(as<const uint8_t*>(b.input) + (off * hidden_width), b.output, b.row + i,
+                        std::min(kTile, b.count - i),
+                        as<const uint8_t*>(b.qrank) + (off * query_rank), b.pquery, b.retained),
+                st);
+            if (b.count <= kTile)
+                qrank_preq = uw;
         }
     if (b.pquery != nullptr)
         return;
@@ -354,7 +374,10 @@ void prepare_tile_queries(TargetAttention& s, const AttLayer& att, const AttTile
     const int32_t min_1sm = wq.rows >= 32768 ? 128 : 24;
     if (b.count >= 192 && b.count <= kTile &&
         s.queries(att.layer).rows() < wide_projection_threshold && s.wide_projection.prepared())
-        s.wide_projection.project(wq, {b.qrank, q, b.count, st});
+        qrank_preq ? s.wide_projection.project_prequant(wq, {b.qrank, q, b.count, st})
+                   : s.wide_projection.project(wq, {b.qrank, q, b.count, st});
+    else if (qrank_preq && b.count >= min_1sm && b.count < wide_projection_min_rows)
+        s.wide_projection.project_prequant_1sm(wq, {b.qrank, q, b.count, st});
     else if (b.count < min_1sm || !s.wide_projection.try_project_1sm(wq, {b.qrank, q, b.count, st}))
         ck(project_mxfp8(s, b.qrank, s.layers[att.layer].query_b, q, b.count, st));
 }
@@ -497,14 +520,20 @@ void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st
     const bool write_win = layer != candidate_layer || upper.rows() == 0;
     const bool ret_pair =
         rows >= retained_projection_pair_min_rows && rows <= retained_projection_pair_max_rows;
+    const bool prequant_pair = io.prequant && write_win && !tiles.compact && rows >= 24 &&
+                               rows <= kTile && w.query_a.format == WeightFormat::mxfp8 &&
+                               w.window_kv.format == WeightFormat::mxfp8 &&
+                               wide_projection.prepared();
     const bool joined =
-        write_win && !tiles.compact && (rows <= compact_projection_pair_rows || ret_pair) &&
-        (rows >= kMinP || plan.rows() < kMinP) && w.query_a.format == WeightFormat::mxfp8 &&
-        w.window_kv.format == WeightFormat::mxfp8;
+        prequant_pair ||
+        (write_win && !tiles.compact && (rows <= compact_projection_pair_rows || ret_pair) &&
+         (rows >= kMinP || plan.rows() < kMinP) && w.query_a.format == WeightFormat::mxfp8 &&
+         w.window_kv.format == WeightFormat::mxfp8);
     if (retained && (rows > retained_workspace_rows || top_k > max_index_topk))
         throw std::logic_error("Invalid retained target attention decode plan or workspace");
     if (write_win) {
-        build_window(*this, layer, b, io.input, st, joined ? work.query_a.bytes() : nullptr);
+        build_window(*this, layer, b, io.input, st, joined ? work.query_a.bytes() : nullptr,
+                     prequant_pair);
         if (owner >= 0 && layer == kv_owner_layers[owner])
             append_cache(*this, owner, io.input, st);
     }

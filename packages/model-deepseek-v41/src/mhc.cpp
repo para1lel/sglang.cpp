@@ -25,6 +25,25 @@ bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void*
     check_cuda(ops_deepseek_v41().mhc.mhc_launch_shifted(&req, 1, b.stream));
     return true;
 }
+bool mhc_shifted_post_fp8(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
+                          MhcFp8Out fp8) {
+    if (fp8.values == nullptr)
+        return mhc_shifted_post(w, b, br, post), false;
+    if (ops_deepseek_v41().mhc.mhc_shifted_supported(b.rows) == 0 || w.packed == nullptr)
+        return false;
+    const SglangOpsDeepSeekMhcShiftedV1 req{
+        w.scale,   w.base,  w.norm, w.packed, b.residual, b.previous,
+        b.current, b.input, br,     post,     b.rows,
+    };
+    const SglangOpsDeepSeekMhcFp8OutV1 out{
+        fp8.values,
+        fp8.row_scales,
+        fp8.swizzled_scales,
+        fp8.req_rows,
+    };
+    check_cuda(ops_deepseek_v41().mhc.mhc_launch_shifted_fp8(&req, &out, 1, b.stream));
+    return true;
+}
 bool mhc_ar_shifted_supported(int rows) noexcept {
     return ops_deepseek_v41().mhc.mhc_ar_shifted_supported(rows) != 0;
 }
@@ -56,6 +75,25 @@ void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b) {
     }
     begin_mhc(w, b.residual, b.previous, b.current, b.input, b.rows, b.stream, MhcPrecision::tf32,
               b.scratch);
+}
+bool mhc_shifted_fp8(const MhcWeights& w, const MhcPrenormBatch& b, MhcFp8Out fp8) {
+    if (fp8.values != nullptr && ops_deepseek_v41().mhc.mhc_shifted_supported(b.rows) != 0 &&
+        w.packed != nullptr) {
+        const SglangOpsDeepSeekMhcShiftedV1 req{
+            w.scale,   w.base,  w.norm,  w.packed, b.residual, b.previous,
+            b.current, b.input, nullptr, nullptr,  b.rows,
+        };
+        const SglangOpsDeepSeekMhcFp8OutV1 out{
+            fp8.values,
+            fp8.row_scales,
+            fp8.swizzled_scales,
+            fp8.req_rows,
+        };
+        check_cuda(ops_deepseek_v41().mhc.mhc_launch_shifted_fp8(&req, &out, 0, b.stream));
+        return true;
+    }
+    mhc_shifted(w, b);
+    return false;
 }
 MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch) {
     const int dev = w.device();

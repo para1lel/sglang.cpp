@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <math_constants.h>
 namespace sglang::ops_deepseek_v41 {
 namespace {
@@ -339,9 +340,121 @@ __device__ __forceinline__ void shifted_mix(const float* c, float* mix, int lane
         n *= shifted_rcp(rsum(n) + kMixEps), n *= shifted_rcp(csum(n) + kMixEps);
     mix[8 + lane] = n;
 }
-template <int Toks>
+struct MhcFp8Out {
+    uint8_t* values;
+    uint8_t* row_scales;
+    uint8_t* swizzled_scales;
+    const int32_t* req_rows;
+};
+struct MhcFp8Pos {
+    int row, col, actual, lane;
+};
+__device__ __forceinline__ size_t mhc_sc_off(int r, int c) {
+    constexpr size_t kScCols = hidden_width / 32;
+    const size_t tile =
+        ((static_cast<size_t>(r) / 128U) * (kScCols / 4U)) + (static_cast<size_t>(c) / 4U);
+    return (tile * 512U) + ((static_cast<size_t>(r) % 32U) * 16U) +
+           (((static_cast<size_t>(r) % 128U) / 32U) * 4U) + (static_cast<size_t>(c) % 4U);
+}
+__device__ __forceinline__ unsigned mhc_ue8m0_exp(float amax) {
+    const unsigned raw =
+        ((__float_as_uint(fmaxf(amax, 1.0e-4F) * (1.0F / 448.0F)) + 0x007fffffU) & 0x7f800000U) >>
+        23U;
+    return min(254U, max(1U, raw));
+}
+__device__ __forceinline__ void emit_mhc_fp8_quad(const uint32_t (&ow)[4], MhcFp8Pos pos,
+                                                  const MhcFp8Out& fp8) {
+    constexpr int kScCols = hidden_width / 32;
+    const int col_blk = pos.col / 32;
+    if (pos.row >= pos.actual) {
+        if ((pos.lane % 4) == 0 && fp8.swizzled_scales != nullptr)
+            fp8.swizzled_scales[mhc_sc_off(pos.row, col_blk)] = 0;
+        return;
+    }
+    const float a0 = __uint_as_float(ow[0] << 16U);
+    const float a1 = __uint_as_float(ow[0] & 0xffff0000U);
+    const float a2 = __uint_as_float(ow[1] << 16U);
+    const float a3 = __uint_as_float(ow[1] & 0xffff0000U);
+    const float a4 = __uint_as_float(ow[2] << 16U);
+    const float a5 = __uint_as_float(ow[2] & 0xffff0000U);
+    const float a6 = __uint_as_float(ow[3] << 16U);
+    const float a7 = __uint_as_float(ow[3] & 0xffff0000U);
+    float m = fmaxf(fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+                    fmaxf(fmaxf(fabsf(a4), fabsf(a5)), fmaxf(fabsf(a6), fabsf(a7))));
+    const unsigned mask = 0xfU << (static_cast<unsigned>(pos.lane) & 28U);
+    m = fmaxf(m, __shfl_xor_sync(mask, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(mask, m, 1));
+    const unsigned exp = mhc_ue8m0_exp(m);
+    const float inv = __uint_as_float((254U - exp) << 23U);
+    if (fp8.values != nullptr) {
+        const uint32_t lo =
+            __nv_cvt_float2_to_fp8x2({a0 * inv, a1 * inv}, __NV_SATFINITE, __NV_E4M3) |
+            (static_cast<unsigned>(
+                 __nv_cvt_float2_to_fp8x2({a2 * inv, a3 * inv}, __NV_SATFINITE, __NV_E4M3))
+             << 16U);
+        const uint32_t hi =
+            __nv_cvt_float2_to_fp8x2({a4 * inv, a5 * inv}, __NV_SATFINITE, __NV_E4M3) |
+            (static_cast<unsigned>(
+                 __nv_cvt_float2_to_fp8x2({a6 * inv, a7 * inv}, __NV_SATFINITE, __NV_E4M3))
+             << 16U);
+        *reinterpret_cast<uint2*>(fp8.values + (as<size_t>(pos.row) * hidden_width) + pos.col) =
+            make_uint2(lo, hi);
+    }
+    if ((pos.lane % 4) == 0) {
+        const auto s = static_cast<uint8_t>(exp);
+        if (fp8.row_scales != nullptr)
+            fp8.row_scales[(as<size_t>(pos.row) * kScCols) + col_blk] = s;
+        if (fp8.swizzled_scales != nullptr)
+            fp8.swizzled_scales[mhc_sc_off(pos.row, col_blk)] = s;
+    }
+}
+template <int Toks, bool EmitFp8>
+__device__ __forceinline__ void shifted_write_norm(MhcPrenormBatch b, const void* norm_ptr,
+                                                   const bf16* collapsed, const float (&invs)[Toks],
+                                                   ShiftedPos pos, const MhcFp8Out& fp8) {
+    const int soff = pos.slice * kSlice;
+    const auto* norm = as<const bf16*>(norm_ptr) + soff;
+    const int actual = EmitFp8 && fp8.req_rows != nullptr ? *fp8.req_rows : b.rows;
+    for (int wd = pos.thread - kWarp; pos.thread >= kWarp && wd < Toks * kChunks;
+         wd += kThreads - kWarp) {
+        const int tok = wd / kChunks;
+        if (pos.row + tok >= b.rows)
+            continue;
+        const int col = (wd % kChunks) * 8;
+        const uint4 sv =
+            *reinterpret_cast<const uint4*>(collapsed + as<ptrdiff_t>(tok * kSlice) + col);
+        const uint4 nv = *reinterpret_cast<const uint4*>(norm + col);
+        const uint32_t sw[4]{sv.x, sv.y, sv.z, sv.w};
+        const uint32_t nw[4]{nv.x, nv.y, nv.z, nv.w};
+        const float inv = invs[tok];
+        uint32_t ow[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto v = shifted_unpack(sw[i]);
+            const auto n2 = shifted_unpack(nw[i]);
+            const auto p = __floats2bfloat162_rn((v.x * inv) * n2.x, (v.y * inv) * n2.y);
+            ow[i] = *reinterpret_cast<const uint32_t*>(&p);
+        }
+        *reinterpret_cast<uint4*>(as<bf16*>(b.input) +
+                                  (as<ptrdiff_t>(pos.row + tok) * hidden_width) + soff + col) =
+            make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        if constexpr (EmitFp8)
+            emit_mhc_fp8_quad(ow, {pos.row + tok, soff + col, actual, pos.thread}, fp8);
+    }
+    if constexpr (EmitFp8) {
+        if (fp8.swizzled_scales != nullptr && blockIdx.y + 1U == gridDim.y) {
+            constexpr int kSliceBlks = kSlice / 32;
+            const int tail = (((b.rows + 127) / 128) * 128) - b.rows;
+            for (int i = pos.thread; i < tail * kSliceBlks; i += kThreads)
+                fp8.swizzled_scales[mhc_sc_off(b.rows + (i / kSliceBlks),
+                                               (pos.slice * kSliceBlks) + (i % kSliceBlks))] = 0;
+        }
+    }
+}
+template <int Toks, bool EmitFp8 = false>
 __device__ __forceinline__ void shifted_finish(MhcPrenormBatch b, ShiftedW w, int first, int slice,
-                                               const bf16* collapsed, float* partials) {
+                                               const bf16* collapsed, float* partials,
+                                               MhcFp8Out fp8) {
     __shared__ float coeffs[hc_coefficients], inv0, invs[Toks];
     const int lane = as<int>(threadIdx.x);
     cg::cluster_group::sync();
@@ -372,30 +485,7 @@ __device__ __forceinline__ void shifted_finish(MhcPrenormBatch b, ShiftedW w, in
         }
         shifted_mix(coeffs, mix, lane);
     }
-    const int soff = slice * kSlice;
-    const auto* norm = as<const bf16*>(w.norm) + soff;
-    for (int wd = lane - kWarp; lane >= kWarp && wd < Toks * kChunks; wd += kThreads - kWarp) {
-        const int tok = wd / kChunks;
-        if (first + tok >= b.rows)
-            continue;
-        const int col = (wd % kChunks) * 8;
-        const uint4 sv =
-            *reinterpret_cast<const uint4*>(collapsed + as<ptrdiff_t>(tok * kSlice) + col);
-        const uint4 nv = *reinterpret_cast<const uint4*>(norm + col);
-        const uint32_t sw[4]{sv.x, sv.y, sv.z, sv.w};
-        const uint32_t nw[4]{nv.x, nv.y, nv.z, nv.w};
-        const float inv = invs[tok];
-        uint32_t ow[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const auto v = shifted_unpack(sw[i]);
-            const auto n2 = shifted_unpack(nw[i]);
-            const auto p = __floats2bfloat162_rn((v.x * inv) * n2.x, (v.y * inv) * n2.y);
-            ow[i] = *reinterpret_cast<const uint32_t*>(&p);
-        }
-        *reinterpret_cast<uint4*>(as<bf16*>(b.input) + (as<ptrdiff_t>(first + tok) * hidden_width) +
-                                  soff + col) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-    }
+    shifted_write_norm<Toks, EmitFp8>(b, w.norm, collapsed, invs, {first, slice, lane}, fp8);
 }
 struct alignas(16) ArLamportState {
     uint4 layout;
@@ -586,7 +676,20 @@ retained_shifted(MhcPrenormBatch b, ShiftedW w, const bf16* branch, bf16* post) 
     const int slice = as<int>(cg::cluster_group::block_rank());
     const int first = as<int>(blockIdx.y) * Toks;
     shifted_proj<Fused, Toks>(b, w.packed, partials, collapsed, first, slice, branch, post);
-    shifted_finish<Toks>(b, w, first, slice, collapsed, partials);
+    shifted_finish<Toks>(b, w, first, slice, collapsed, partials, MhcFp8Out{});
+    __syncthreads();
+    pdl_trigger();
+}
+template <bool Fused, int Toks>
+__global__ __launch_bounds__(kThreads, 3) void __attribute__((SGLANG_RETAINED_CLUSTER))
+retained_shifted_fp8(MhcPrenormBatch b, ShiftedW w, const bf16* branch, bf16* post, MhcFp8Out fp8) {
+    pdl_wait();
+    __shared__ alignas(16) bf16 collapsed[Toks * kSlice];
+    __shared__ float partials[Toks * kParts];
+    const int slice = as<int>(cg::cluster_group::block_rank());
+    const int first = as<int>(blockIdx.y) * Toks;
+    shifted_proj<Fused, Toks>(b, w.packed, partials, collapsed, first, slice, branch, post);
+    shifted_finish<Toks, true>(b, w, first, slice, collapsed, partials, fp8);
     __syncthreads();
     pdl_trigger();
 }
@@ -722,7 +825,7 @@ __global__ __launch_bounds__(kThreads, Toks == 4 ? 2 : 3) void
         }
         __syncthreads();
         shifted_reduce_parts<Toks>(sums, sq, partials, first, b);
-        shifted_finish<Toks>(b, w, first, slice, collapsed, partials);
+        shifted_finish<Toks>(b, w, first, slice, collapsed, partials, MhcFp8Out{});
         if (ty + as<int>(gridDim.y) < num_y)
             cg::cluster_group::sync();
     }
@@ -861,5 +964,32 @@ cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t
                           sw, static_cast<const bf16*>(nullptr), static_cast<bf16*>(nullptr));
     return launch_pdl(retained_shifted<false, 8>, dim3(kSlices, (b.rows + 7) / 8), blk, s, b, sw,
                       static_cast<const bf16*>(nullptr), static_cast<bf16*>(nullptr));
+}
+cudaError_t mhc_launch_shifted_fp8(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                   const SglangOpsDeepSeekMhcFp8OutV1* fp8, int32_t with_post,
+                                   cudaStream_t s) {
+    if (fp8 == nullptr ||
+        (fp8->values == nullptr && fp8->row_scales == nullptr && fp8->swizzled_scales == nullptr))
+        return mhc_launch_shifted(req, with_post, s);
+    if (req == nullptr || !ok_rows(req->rows) || req->packed == nullptr)
+        return cudaErrorInvalidValue;
+    const MhcPrenormBatch b{req->residual, req->previous, req->current, req->input, req->rows};
+    const ShiftedW sw{req->scale, req->base, req->norm, as<const uint4*>(req->packed)};
+    const MhcFp8Out out{fp8->values, fp8->row_scales, fp8->swizzled_scales, fp8->req_rows};
+    const dim3 blk(kThreads);
+    if (with_post != 0) {
+        if (b.rows <= 64)
+            return launch_pdl(retained_shifted_fp8<true, 4>, dim3(kSlices, (b.rows + 3) / 4), blk,
+                              s, b, sw, as<const bf16*>(req->branch_out), as<bf16*>(req->post_out),
+                              out);
+        return launch_pdl(retained_shifted_fp8<true, 8>, dim3(kSlices, (b.rows + 7) / 8), blk, s, b,
+                          sw, as<const bf16*>(req->branch_out), as<bf16*>(req->post_out), out);
+    }
+    if (b.rows <= 64)
+        return launch_pdl(retained_shifted_fp8<false, 4>, dim3(kSlices, (b.rows + 3) / 4), blk, s,
+                          b, sw, static_cast<const bf16*>(nullptr), static_cast<bf16*>(nullptr),
+                          out);
+    return launch_pdl(retained_shifted_fp8<false, 8>, dim3(kSlices, (b.rows + 7) / 8), blk, s, b,
+                      sw, static_cast<const bf16*>(nullptr), static_cast<bf16*>(nullptr), out);
 }
 }

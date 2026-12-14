@@ -53,6 +53,9 @@ class DepLmcache {
     void submit_offload_wave(int rank, cache::DepPageCache& cache,
                              std::span<const cache::DepPublishedPage> pages,
                              std::span<const std::size_t> run_ends);
+    void tick_offload_age(int rank, cache::DepPageCache& cache);
+    void flush_offload_rank(int rank, cache::DepPageCache& cache);
+    void discard_pending_offloads(int rank, cache::DepPageCache& cache) noexcept;
     void submit_load(DepLoadRequest req);
     void drain_completions(std::vector<DepOffloadDone>& offloads_out,
                            std::vector<DepLoadDone>& loads_out);

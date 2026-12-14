@@ -9,6 +9,8 @@
 namespace sglang::ops_deepseek_v41 {
 namespace {
 namespace ds = sglang::deepseek_v41;
+static_assert(std::is_standard_layout_v<SglangOpsDeepSeekMhcFp8OutV1>);
+static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekMhcFp8OutV1>);
 static_assert(std::is_standard_layout_v<SglangOpsDeepSeekV41V1>);
 static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekV41V1>);
 static_assert(std::is_standard_layout_v<SglangOpsDeepSeekEngramHostTableV1>);
@@ -211,7 +213,7 @@ cudaError_t w_launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* a
     return launch_swiglu_requant_routed(arena, inter, s, small_batch);
 }
 constexpr SglangOpsDeepSeekV41V1 kOpsApi{
-    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V4,
+    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V5,
     .struct_size = sizeof(SglangOpsDeepSeekV41V1),
     .linear =
         {
@@ -274,6 +276,7 @@ constexpr SglangOpsDeepSeekV41V1 kOpsApi{
             .mhc_pack_proj = mhc_pack_proj,
             .mhc_shifted_supported = mhc_shifted_supported,
             .mhc_launch_shifted = mhc_launch_shifted,
+            .mhc_launch_shifted_fp8 = mhc_launch_shifted_fp8,
             .mhc_ar_shifted_supported = mhc_ar_shifted_supported,
             .mhc_launch_ar_shifted = mhc_launch_ar_shifted,
         },

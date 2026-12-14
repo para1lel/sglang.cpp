@@ -1,9 +1,11 @@
 #include "sglang/ops_deepseek_v41/detail/kernels.h"
+#include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda/ptx>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <tuple>
@@ -279,6 +281,249 @@ template <int E, int K> __global__ __launch_bounds__(E) void gate_select(SelIn i
     }
     finish_select_warp<E, K>(wfin, row, lane, out);
 }
+struct GateBias {
+    const float *bias, *image_bias;
+    const uint16_t* image_mask;
+    int rows;
+};
+struct GateSlice {
+    int r0, sp;
+};
+struct GateCell {
+    int rl, et, tid;
+};
+template <int E> struct alignas(512) FusedStage {
+    __nv_bfloat16 weight[E / kCols][kCols][kDep];
+    __nv_bfloat16 input[kRowT][kDep];
+};
+template <int E> struct FusedShared {
+    union {
+        FusedStage<E> bufs[kStg];
+        struct {
+            float partial[kRowT][E];
+            Ranked fin[(kThr / kWarp) * 6];
+        } sel;
+    };
+    Barriers bars[kStg];
+    unsigned tmem;
+};
+template <int E, int Splits>
+__device__ __forceinline__ void fused_gate_tma_loop(FusedShared<E>& sh, const Maps& maps,
+                                                    GateSlice sl) {
+    constexpr int kNT = E / kCols;
+    constexpr int cnt = kHid / (Splits * kDep);
+    const int start = sl.sp * cnt * kDep;
+    constexpr auto bytes = static_cast<unsigned>(sizeof(FusedStage<E>));
+    for (int i = 0; i < cnt; ++i) {
+        const int s = i % kStg;
+        const int k = start + (i * kDep);
+        if (i >= kStg)
+            wait_for(&sh.bars[s].mma, ((i / kStg) - 1) % 2);
+        asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n"
+                     "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                     "[%2], [%3, {%4, %5}], [%0];" ::"r"(smem(&sh.bars[s].load)),
+                     "r"(bytes), "r"(smem(sh.bufs[s].input)), "l"(&maps.input), "r"(k), "r"(sl.r0)
+                     : "memory");
+#pragma unroll
+        for (int et = 0; et < kNT; ++et)
+            asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                         "[%0], [%1, {%2, %3}], [%4];" ::"r"(smem(sh.bufs[s].weight[et])),
+                         "l"(&maps.weight), "r"(k), "r"(et * kCols), "r"(smem(&sh.bars[s].load))
+                         : "memory");
+    }
+}
+template <int E, int Splits>
+__device__ __forceinline__ void fused_gate_mma_loop(FusedShared<E>& sh) {
+    constexpr int kNT = E / kCols;
+    constexpr int cnt = kHid / (Splits * kDep);
+    constexpr unsigned d =
+        ((kCols / 16U) << 24) | ((kRowT / 8U) << 17) | (1U << 4) | (1U << 7) | (1U << 10);
+    const unsigned tmem = sh.tmem;
+    for (int i = 0; i < cnt; ++i) {
+        const int s = i % kStg;
+        wait_for(&sh.bars[s].load, (i / kStg) % 2);
+#pragma unroll
+        for (int et = 0; et < kNT; ++et) {
+#pragma unroll
+            for (int k = 0; k < kDep; k += 16)
+                asm volatile("{ .reg .pred add; setp.ne.u32 add, %4, 0;\n"
+                             "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, add; }" ::"r"(
+                                 tmem + static_cast<unsigned>(et * kRowT)),
+                             "l"(desc_of(sh.bufs[s].weight[et][0] + k)),
+                             "l"(desc_of(sh.bufs[s].input[0] + k)), "r"(d),
+                             "r"(static_cast<unsigned>(i != 0 || k != 0))
+                             : "memory");
+        }
+        asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(
+                         smem(&sh.bars[s].mma))
+                     : "memory");
+    }
+    for (const auto& b : sh.bars)
+        wait_for(&b.mma, ((cnt / kStg) - 1) % 2);
+}
+template <int E, int Splits>
+__device__ __forceinline__ float fused_gate_val(const float (&acc)[E / kCols][kRowT],
+                                                const float* partial, GateCell c) {
+    if constexpr (Splits == 1)
+        return acc[c.et][c.rl];
+    const int ex = (c.et * kCols) + c.tid;
+    float v = 0.F;
+#pragma unroll
+    for (int peer = 0; peer < Splits; ++peer) {
+        const auto* pp = cooperative_groups::cluster_group::map_shared_rank(partial, peer);
+        v += pp[(c.rl * E) + ex];
+    }
+    return v;
+}
+template <int E, int K>
+__device__ __forceinline__ void fused_gate_finish_row(const Ranked* fin, int row, int lane,
+                                                      FfnRoutes out) {
+    constexpr int kFin = (kThr / kWarp) * K;
+    constexpr int kFinPt = (kFin + kWarp - 1) / kWarp;
+    constexpr Ranked kOff{0, E, 0.F};
+    Ranked wfin[kFinPt];
+#pragma unroll
+    for (int i = 0; i < kFinPt; ++i) {
+        const int idx = (i * kWarp) + lane;
+        wfin[i] = idx < kFin ? fin[idx] : kOff;
+    }
+    finish_select_warp<E, K>(wfin, row, lane, out);
+}
+template <int E, int K, int Splits>
+__device__ __forceinline__ void fused_gate_select_rows(const float (&acc)[E / kCols][kRowT],
+                                                       const float* partial, Ranked* fin,
+                                                       GateSlice sl, GateBias gb, FfnRoutes out) {
+    constexpr int kNT = E / kCols;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 0 || tid >= kThr)
+        __builtin_unreachable();
+    const int lane = tid % kWarp;
+    const int grp = tid / kWarp;
+    for (int rl = sl.sp; rl < kRowT; rl += Splits) {
+        const int row = sl.r0 + rl;
+        if (row >= gb.rows)
+            continue;
+        const auto* bias =
+            gb.image_mask != nullptr && gb.image_mask[row] != 0 ? gb.image_bias : gb.bias;
+        Ranked cands[kNT];
+#pragma unroll
+        for (int et = 0; et < kNT; ++et) {
+            const int ex = (et * kCols) + tid;
+            const float v = fused_gate_val<E, Splits>(acc, partial, {rl, et, tid});
+            const float w = sqrtf(v > 20.F ? v : log1pf(expf(v)));
+            const float sc = w + bias[ex];
+            cands[et] = {isnan(sc) ? 0U : score_key(sc), ex, w};
+        }
+        collect_fin<E, K>(cands, fin + static_cast<ptrdiff_t>(grp * K), lane);
+        __syncthreads();
+        if (grp == 0)
+            fused_gate_finish_row<E, K>(fin, row, lane, out);
+        __syncthreads();
+    }
+}
+template <int E, int K, int Splits>
+__global__ __launch_bounds__(kThr) void gate_fused(const __grid_constant__ Maps maps, GateBias gb,
+                                                   FfnRoutes out) {
+    extern __shared__ char raw_smem[];
+    auto& sh = *reinterpret_cast<FusedShared<E>*>(raw_smem);
+    constexpr int kNT = E / kCols;
+    constexpr int kTCols = kNT == 1 ? 32 : 64;
+    const int tid = static_cast<int>(threadIdx.x);
+    const GateSlice sl{
+        (Splits == 1 ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.x / Splits)) *
+            kRowT,
+        Splits == 1 ? 0 : static_cast<int>(blockIdx.x % Splits),
+    };
+    if (tid == 0) {
+        for (const auto& b : sh.bars)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                         "mbarrier.init.shared::cta.b64 [%1], 1;" ::"r"(smem(&b.load)),
+                         "r"(smem(&b.mma))
+                         : "memory");
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    if (tid < kWarp)
+        cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &sh.tmem, kTCols),
+            cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
+    gate_pdl_wait();
+    __syncthreads();
+    if (tid == 0)
+        fused_gate_tma_loop<E, Splits>(sh, maps, sl);
+    else if (tid == kWarp)
+        fused_gate_mma_loop<E, Splits>(sh);
+    cuda::ptx::tcgen05_fence_before_thread_sync(), __syncthreads(),
+        cuda::ptx::tcgen05_fence_after_thread_sync();
+    const unsigned tbase = sh.tmem + ((static_cast<unsigned>(tid) / kWarp) << 21);
+    const unsigned tmem = sh.tmem;
+    float acc[kNT][kRowT];
+#pragma unroll
+    for (int et = 0; et < kNT; ++et) {
+        unsigned vals[kRowT];
+        cuda::ptx::tcgen05_ld_32x32b(vals, tbase + static_cast<unsigned>(et * kRowT));
+        cuda::ptx::tcgen05_wait_ld();
+#pragma unroll
+        for (int i = 0; i < kRowT; ++i)
+            acc[et][i] = __uint_as_float(vals[i]);
+    }
+    __syncthreads();
+    if (tid < kWarp)
+        cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, tmem, kTCols);
+    if constexpr (Splits > 1) {
+#pragma unroll
+        for (int et = 0; et < kNT; ++et) {
+#pragma unroll
+            for (int i = 0; i < kRowT; ++i)
+                sh.sel.partial[i][(et * kCols) + tid] = acc[et][i];
+        }
+        __syncthreads();
+        cooperative_groups::cluster_group::sync();
+    }
+    fused_gate_select_rows<E, K, Splits>(acc, &sh.sel.partial[0][0], sh.sel.fin, sl, gb, out);
+    if constexpr (Splits > 1)
+        cooperative_groups::cluster_group::sync();
+    gate_pdl_trigger();
+}
+template <int E, int K, int Splits>
+cudaError_t launch_gate_fused(const Maps& maps, const GateBias& gb, const FfnRoutes& routes,
+                              cudaStream_t stream) {
+    constexpr size_t smem = sizeof(FusedShared<E>);
+    static std::atomic<uint64_t> ready{0};
+    int dev = -1;
+    if (const auto e = cudaGetDevice(&dev); e != cudaSuccess)
+        return e;
+    const uint64_t bit = dev >= 0 && dev < 64 ? (uint64_t{1} << static_cast<unsigned>(dev)) : 0ULL;
+    if (bit == 0ULL || (ready.load(std::memory_order_acquire) & bit) == 0ULL) {
+        if (const auto e = cudaFuncSetAttribute(gate_fused<E, K, Splits>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(smem));
+            e != cudaSuccess)
+            return e;
+        if constexpr (Splits > 1)
+            if (const auto e = cudaFuncSetAttribute(
+                    gate_fused<E, K, Splits>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+                e != cudaSuccess)
+                return e;
+        if (bit != 0ULL)
+            ready.fetch_or(bit, std::memory_order_release);
+    }
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    unsigned nattrs = 1;
+    if constexpr (Splits > 1) {
+        attrs[1].id = cudaLaunchAttributeClusterDimension;
+        attrs[1].val.clusterDim = {static_cast<unsigned>(Splits), 1, 1};
+        nattrs = 2;
+    }
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(static_cast<unsigned>(cdiv(gb.rows, kRowT) * Splits), 1U);
+    cfg.blockDim = dim3(kThr);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cfg.attrs = attrs;
+    cfg.numAttrs = nattrs;
+    return cudaLaunchKernelEx(&cfg, gate_fused<E, K, Splits>, maps, gb, routes);
+}
 struct MapKey {
     const void* data;
     int h;
@@ -339,15 +584,23 @@ cudaError_t gate_launch(const SglangOpsDeepSeekGateLaunchV1* req, cudaStream_t s
     if (const auto e = encode_map(req->router_data, {req->experts, kCols}, maps.weight);
         e != cudaSuccess)
         return e;
+    const GateBias gb{req->bias, req->image_bias, req->image_mask, req->rows};
+    const FfnRoutes routes{req->ids, req->weights};
+    if (req->experts == kTgtE) {
+        if (req->rows >= 1024)
+            return launch_gate_fused<kTgtE, 6, 1>(maps, gb, routes, stream);
+        return launch_gate_fused<kTgtE, 6, 8>(maps, gb, routes, stream);
+    }
+    if (req->experts == kDrfE) {
+        if (req->rows >= 1024)
+            return launch_gate_fused<kDrfE, 3, 1>(maps, gb, routes, stream);
+        return launch_gate_fused<kDrfE, 3, 8>(maps, gb, routes, stream);
+    }
     gate_scores<<<dim3(req->experts / kCols, cdiv(req->rows, kRowT), req->splits), kThr, 0,
                   stream>>>(maps, req->scores, {req->rows, req->splits});
     if (const auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     const SelIn sel{req->scores, req->bias, req->image_bias, req->image_mask, req->splits};
-    const FfnRoutes routes{req->ids, req->weights};
-    if (req->experts == kTgtE)
-        return launch_gate_pdl(gate_select<kTgtE, 6>, dim3(static_cast<unsigned>(req->rows)),
-                               dim3(kTgtE), stream, sel, routes);
     return launch_gate_pdl(gate_select<kDrfE, 3>, dim3(static_cast<unsigned>(req->rows)),
                            dim3(kDrfE), stream, sel, routes);
 }

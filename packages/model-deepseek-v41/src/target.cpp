@@ -164,15 +164,19 @@ void TargetRankState::embed_tokens(i32 n, std::span<const ImageSlice> imgs) {
     }
     ck(mhc_expand(work.in.data(), work.res.data(), ptr<float>(work.fmix), n, kH, s));
     const auto& w = layers.front().attention;
-    mhc_shifted(w, {
-                       work.res.data(),
-                       ptr<float>(work.fmix),
-                       ptr<float>(work.amix),
-                       work.in.data(),
-                       n,
-                       s,
-                       ptr<float>(work.mhc_dots),
-                   });
+    const MhcFp8Out fp8 =
+        n <= wide_projection_tile ? attn.wide_projection.fp8_stage() : MhcFp8Out{};
+    l0_preq = mhc_shifted_fp8(w,
+                              {
+                                  work.res.data(),
+                                  ptr<float>(work.fmix),
+                                  ptr<float>(work.amix),
+                                  work.in.data(),
+                                  n,
+                                  s,
+                                  ptr<float>(work.mhc_dots),
+                              },
+                              fp8);
 }
 void TargetRankState::prepare_tokens(const TargetRankBatch& b, i32 pad, bool skip_embed) {
     const DeviceGuard g(dev);
@@ -221,13 +225,14 @@ std::unique_ptr<DecodeGraph> TargetRankState::capture_full(i32 n, bool ret) {
             for (i32 l = 0; l < kLayers; ++l) {
                 if (n > 0 && (l == 1 || l == 14))
                     apply_engram(l, nullptr, n);
+                bool preq = false;
                 if (n > 0) {
                     const bool fp =
                         l > 0 && target_can_fuse_ffn_post({l - 1, n, true, draft != nullptr});
                     forward_attn(l, n, true, ret, fp);
-                    prepare_ffn(l, n);
+                    preq = prepare_ffn_fp8(l, n, mega_ffn->fp8_stage(rank));
                 }
-                mega_ffn->enqueue_rank_capture(l, rank, make_ffn(l, n));
+                mega_ffn->enqueue_rank_capture(l, rank, make_ffn(l, n), MegaMoePass::target, preq);
                 if (n > 0 && !target_can_fuse_ffn_post({l, n, true, draft != nullptr})) {
                     const bool solo = l + 1 == 1 || l + 1 == 14 || l + 1 == kLayers;
                     ck(mhc_post(work.out.data(), work.res.data(), ptr<float>(work.fmix),
@@ -245,7 +250,8 @@ void TargetRankState::prepare_graphs(i32 max_rows, bool capture) {
     const DeviceGuard g(dev);
     auto* const s = stream.get();
     stream.synchronize();
-    gcap = max_rows, graphs.clear(), empty_graph.reset(), gstorage.reset();
+    gcap = max_rows, graphs.clear(), rank_commit_graphs.clear(), empty_graph.reset(),
+    gstorage.reset();
     if (max_rows > 0)
         attn.reserve_retained_decode(max_rows);
     if (max_rows == 0 || (!capture && !ret_verify))
@@ -333,38 +339,54 @@ void TargetRankState::input_mhc(const MhcWeights& w, bool is_attn, bool shifted,
                   dots);
 }
 void TargetRankState::forward_attn(i32 l, i32 n, bool pad, bool ret, bool fused_prev) {
+    bool preq = l == 0 && l0_preq;
+    l0_preq = false;
     if (draft && l >= kTap0)
         ck(mhc_mean(work.res.data(), work.taps[l - kTap0].data(), n, kH, kH, stream.get()));
     if (l > 0) {
+        const bool can_preq =
+            n <= wide_projection_tile && (pad || l != kUpper || attn.upper.retained_rows.empty());
+        const MhcFp8Out fp8 = can_preq ? attn.wide_projection.fp8_stage() : MhcFp8Out{};
+        const MhcPrenormBatch mb{
+            work.res.data(), ptr<float>(work.fmix),     ptr<float>(work.amix), work.in.data(), n,
+            stream.get(),    ptr<float>(work.mhc_dots),
+        };
         if (fused_prev) {
-            if (!mhc_shifted_post(layers[l].attention,
-                                  {
-                                      work.res.data(),
-                                      ptr<float>(work.fmix),
-                                      ptr<float>(work.amix),
-                                      work.in.data(),
-                                      n,
-                                      stream.get(),
-                                  },
-                                  work.out.data(), work.res.data()))
+            if (fp8.values != nullptr) {
+                if (!mhc_shifted_post_fp8(layers[l].attention, mb, work.out.data(), work.res.data(),
+                                          fp8))
+                    throw std::logic_error("Unexpected unaligned fused mHC post");
+                preq = true;
+            } else if (!mhc_shifted_post(layers[l].attention, mb, work.out.data(),
+                                         work.res.data())) {
                 throw std::logic_error("Unexpected unaligned fused mHC post");
+            }
+        } else if (fp8.values != nullptr) {
+            preq = mhc_shifted_fp8(layers[l].attention, mb, fp8);
         } else {
             input_mhc(layers[l].attention, true, true, n);
         }
     }
     if (!pad && l == kUpper)
-        compact_upper();
-    attn.forward_layer(l, {work.in.data(), work.out.data()}, stream.get(), ret);
+        compact_upper(), preq = false;
+    attn.forward_layer(l, {work.in.data(), work.out.data(), preq}, stream.get(), ret);
 }
 void TargetRankState::prepare_ffn(i32 l, i32 n) {
+    static_cast<void>(prepare_ffn_fp8(l, n, {}));
+}
+bool TargetRankState::prepare_ffn_fp8(i32 l, i32 n, MhcFp8Out fp8) {
     const auto* am = ptr<float>(work.amix);
-    if (mhc_shifted_post(
-            layers[l].ffn,
-            {work.res.data(), am, ptr<float>(work.fmix), work.in.data(), n, stream.get()},
-            work.out.data(), work.res.data()))
-        return;
+    const MhcPrenormBatch mb{
+        work.res.data(), am, ptr<float>(work.fmix), work.in.data(), n, stream.get(),
+    };
+    if (fp8.values != nullptr &&
+        mhc_shifted_post_fp8(layers[l].ffn, mb, work.out.data(), work.res.data(), fp8))
+        return true;
+    if (mhc_shifted_post(layers[l].ffn, mb, work.out.data(), work.res.data()))
+        return false;
     ck(mhc_post(work.out.data(), work.res.data(), am, work.res.data(), n, kH, stream.get()));
     input_mhc(layers[l].ffn, false, true, n);
+    return false;
 }
 uint8_t* TargetRankState::prepare_host_scores(std::span<const i32> sel,
                                               std::span<const TargetScoreRange> ranges, sz ord_n) {
@@ -855,7 +877,8 @@ void TargetModel::commit(i32 rank, std::span<const i32> ends,
     }
     auto& r = *state_->ranks[rank];
     const DeviceGuard g(r.dev);
-    r.attn.commit(ends, r.stream.get());
+    if (!TargetState::try_rank_attn_commit_graph(r, ends))
+        r.attn.commit(ends, r.stream.get());
     if (!r.draft)
         return;
     std::array<DraftContext, lane_limit> pending{};

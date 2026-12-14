@@ -13,7 +13,7 @@ constexpr int pad_rows(int r) noexcept {
 auto projs(WideAttentionWeights& w, int out_g) {
     return std::array{
         std::pair{&w.query_a, 1},      std::pair{&w.query_b, 1},  std::pair{&w.window_kv, 1},
-        std::pair{&w.output_a, out_g}, std::pair{&w.output_b, 1},
+        std::pair{&w.output_a, out_g}, std::pair{&w.output_b, 1}, std::pair{&w.index_query, 1},
     };
 }
 size_t sc_bytes(Matrix m, int g) {
@@ -48,11 +48,14 @@ void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights, c
     size_t bytes = 0;
     for (auto& l : weights)
         for (const auto [m, g] : projs(l, out_groups_))
-            bytes += sc_bytes(*m, g);
+            if (m->data != nullptr && m->format == WeightFormat::mxfp8)
+                bytes += sc_bytes(*m, g);
     weight_scales_.reserve(device_, bytes);
     auto* dst = static_cast<uint8_t*>(weight_scales_.data());
     for (auto& l : weights)
         for (const auto [m, g] : projs(l, out_groups_)) {
+            if (m->data == nullptr || m->format != WeightFormat::mxfp8)
+                continue;
             check_cuda(ops_deepseek_v41().linear.wide_swizzle_scales(m->scales, dst, m->rows / g,
                                                                      m->cols / kScW, g, 1, s));
             m->scales = dst;
@@ -67,11 +70,27 @@ void WideAttentionProjection::reserve() {
     input_.reserve(device_, r * in_w), scales_.reserve(device_, r * sc_w),
         intermediate_.reserve(device_, r * inter_w * bf16_bytes);
 }
+MhcFp8Out WideAttentionProjection::fp8_stage() const noexcept {
+    if (!prepared() || input_.data() == nullptr || scales_.data() == nullptr)
+        return {};
+    return MhcFp8Out(static_cast<uint8_t*>(input_.data()), nullptr,
+                     static_cast<uint8_t*>(scales_.data()), nullptr);
+}
 void WideAttentionProjection::project(Matrix w, const WideProjectionBatch& b) const {
     auto* in = static_cast<uint8_t*>(input_.data());
     auto* sc = static_cast<uint8_t*>(scales_.data());
     check_cuda(ops_deepseek_v41().linear.wide_pack_bf16(b.input, in, sc, b.rows, w.cols, b.stream));
     run_wide_gemm({in, sc, to_abi(w), b.output, b.rows, 1, sm_count_, device_}, false, b.stream);
+}
+void WideAttentionProjection::project_prequant(Matrix w, const WideProjectionBatch& b) const {
+    const auto* in = static_cast<const uint8_t*>(input_.data());
+    const auto* sc = static_cast<const uint8_t*>(scales_.data());
+    run_wide_gemm({in, sc, to_abi(w), b.output, b.rows, 1, sm_count_, device_}, false, b.stream);
+}
+void WideAttentionProjection::project_prequant_1sm(Matrix w, const WideProjectionBatch& b) const {
+    const auto* in = static_cast<const uint8_t*>(input_.data());
+    const auto* sc = static_cast<const uint8_t*>(scales_.data());
+    run_wide_gemm({in, sc, to_abi(w), b.output, b.rows, 1, sm_count_, device_}, true, b.stream);
 }
 bool WideAttentionProjection::try_project_1sm(Matrix w, const WideProjectionBatch& b) const {
     int32_t min_rows = 1;

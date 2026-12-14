@@ -224,7 +224,7 @@ int32_t wide_gemm(const SglangOpsDeepSeekWideProjV1* op, int32_t use_1sm, cudaSt
     try {
         if (use_1sm == 0)
             return launch(*op, s, err);
-        if (op->rows > 128 && op->w.cols >= 2048 && (op->groups > 2 || op->w.rows >= 4096))
+        if (op->rows > 128 && op->w.cols >= 1536 && (op->groups > 2 || op->w.rows >= 4096))
             return launch<cute::_128, false>(*op, s, err);
         return launch<cute::_64, true>(*op, s, err);
     } catch (...) {

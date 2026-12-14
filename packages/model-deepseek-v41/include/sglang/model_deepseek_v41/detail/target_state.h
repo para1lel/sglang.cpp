@@ -67,6 +67,7 @@ struct TargetRankState {
     void input_mhc(const MhcWeights& w, bool is_attn, bool shifted, int32_t n);
     void forward_attn(int32_t l, int32_t n, bool pad, bool ret = false, bool fused_prev = false);
     void prepare_ffn(int32_t l, int32_t n);
+    bool prepare_ffn_fp8(int32_t l, int32_t n, MhcFp8Out fp8);
     uint8_t* prepare_host_scores(std::span<const int32_t> sel,
                                  std::span<const TargetScoreRange> ranges, size_t ord_n);
     void project_head(const uint8_t* st, size_t sel_n, void* out_bf16);
@@ -78,7 +79,8 @@ struct TargetRankState {
     int rank = 0, dev = 0, tp_size = 1, rows = 0;
     const MegaMoeWorkspace* mega_ffn = nullptr;
     const Engram* engram = nullptr;
-    bool has_img = false, gwork = false, scores_pending = false, ret_verify = false;
+    bool has_img = false, gwork = false, scores_pending = false, ret_verify = false,
+         l0_preq = false;
     Matrix embed, norm, head;
     DeviceStream stream;
     const RankWeights* rw = nullptr;
@@ -94,6 +96,7 @@ struct TargetRankState {
     std::shared_ptr<void> host_scores, fb_scores, host_samples;
     size_t host_cap = 0, score_count = 0, sample_count = 0;
     std::vector<DecodeBucket> graphs;
+    std::vector<TpCommitGraph> rank_commit_graphs;
     std::unique_ptr<DecodeGraph> empty_graph;
     int32_t gcap = 0;
     std::optional<size_t> gstorage;
@@ -154,9 +157,10 @@ struct TargetState {
                             std::span<const std::span<const std::array<int32_t, 4>>> a);
     bool try_tp_attn_commit_graph(std::span<const int32_t> ends,
                                   cudaGraphExec_t extra_exec = nullptr);
+    static bool try_rank_attn_commit_graph(TargetRankState& r, std::span<const int32_t> ends);
 };
 constexpr std::array target_graph_widths{
-    1,  2,  4,  6,  12,  18,  24,  30,  36,  42,  48,  54,  60,  66,
-    72, 78, 84, 96, 120, 144, 168, 192, 216, 240, 288, 336, 384,
+    1,  2,  4,  6,   12,  18,  24,  30,  36,  42,  48,  54,  60,  66,  72,
+    78, 84, 96, 120, 144, 168, 192, 216, 240, 264, 288, 312, 336, 384,
 };
 }

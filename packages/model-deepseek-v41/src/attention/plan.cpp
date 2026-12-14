@@ -519,7 +519,7 @@ TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32
         layers[l] = load_attention(w, l),
         wide_weights[l] = {
             layers[l].query_a,  layers[l].query_b,  layers[l].window_kv,
-            layers[l].output_a, layers[l].output_b,
+            layers[l].output_a, layers[l].output_b, layers[l].index_query,
         };
     for (sz o = 0; o < owners.size(); ++o) {
         const auto ratio = cache_ratio(as<i32>(o));

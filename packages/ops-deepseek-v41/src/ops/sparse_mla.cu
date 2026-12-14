@@ -116,7 +116,7 @@ template <int M> __device__ __forceinline__ void tmem_op(u32 col, void* p) {
 }
 constexpr u32 kH = 64, kD = 512, kBK = 64, kKvS = 3, kIxS = 4, kScS = 2, kTS = 32, kRope = 64,
               kGH = 8, kWB = 2, kCK = 512, kRGB = 2176, kQCol = 256, kSCol = 384, kEl = 32,
-              kSplitMax = 148, kMaxSp = 10, kFM = 0xFFFFFFFFU;
+              kSplitMax = 592, kMaxSp = 10, kSms = 148, kFM = 0xFFFFFFFFU;
 constexpr i32 kDec = SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
 constexpr float kL2E = 1.4426950408889634074F, kPreSc = 0.04419417382415922F * 1.44269504F;
 template <bool IsFp4> struct KvFmt {
@@ -949,13 +949,14 @@ cudaError_t run_mla(MlaParams p, const MlaTma& tma, i32 r, cudaStream_t s) {
     const cudaLaunchConfig_t cfg{dim3(as<u32>(r), H / 2), 256, 0, s, &pdl, 1};
     return cudaLaunchKernelEx(&cfg, combine_kern<H>, p);
 }
-template <bool R, u32 H, i32 Cap = 40>
+template <bool R, u32 H, i32 Cap = 74>
 cudaError_t dispatch_h(MlaParams p, const MlaTma& t, i32 r, cudaStream_t s) {
     if constexpr (R)
         if (const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK),
-            l = std::min({nb, kMaxSp, kSplitMax / as<u32>(std::clamp(r, 1, Cap))}),
+            l = r > 0 && r <= Cap ? std::min({nb, kMaxSp, kSms / as<u32>(r)}) : 2U,
             b = (nb + l - 1) / l, sp = (nb + b - 1) / b;
-            r > 0 && r <= Cap && nb >= 4 && sp > 1U)
+            (r > 0 && r <= Cap && nb >= 4 && sp > 1U) ||
+            (r > as<i32>(kSms) && r <= 222 && nb >= 16 && as<u32>(r) * 2U <= kSplitMax))
             return p.num_splits = sp, run_mla<true, H, true>(p, t, r, s);
     return p.num_splits = 1U, run_mla<R, H>(p, t, r, s);
 }

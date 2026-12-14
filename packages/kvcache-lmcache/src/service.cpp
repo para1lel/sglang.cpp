@@ -261,20 +261,32 @@ struct LmcacheService::Impl {
     std::deque<AsyncTask> loads;
     bool prefer_load = true;
     size_t active_tasks = 0;
-    bool stopping = true;
-    bool clearing = false;
+    std::atomic_bool stopping{true};
+    std::atomic_bool clearing{false};
     std::atomic_bool healthy{false};
+    std::unique_ptr<std::atomic_uint8_t[]> populated_slots;
+    size_t populated_slot_count = 0;
     uint64_t salt_gen = 0;
     std::vector<std::jthread> workers;
     std::vector<Connection> load_clients;
     Telemetry stats;
+
+    void reset_populated_slots(size_t count) {
+        if (count != populated_slot_count) {
+            populated_slots = count != 0 ? std::make_unique<std::atomic_uint8_t[]>(count) : nullptr;
+            populated_slot_count = count;
+        }
+        for (size_t i = 0; i < populated_slot_count; ++i)
+            populated_slots[i].store(0, std::memory_order_relaxed);
+    }
 
     bool daemon_healthy() const noexcept {
         return healthy.load(std::memory_order_acquire) && supervisor.alive();
     }
 
     bool ready_locked() const noexcept {
-        return !stopping && !clearing && daemon_healthy();
+        return !stopping.load(std::memory_order_acquire) &&
+               !clearing.load(std::memory_order_acquire) && daemon_healthy();
     }
 
     bool connect(Connection& conn, uint32_t timeout, std::string& err) {
@@ -331,9 +343,13 @@ struct LmcacheService::Impl {
         for (const auto& slot : slots) {
             if (slot.flags != kProtoSlotReserved)
                 continue;
-            if (slot.offset == end) {
+            const size_t idx = slot.offset / slot_bytes;
+            if (idx < populated_slot_count &&
+                populated_slots[idx].load(std::memory_order_acquire) != 0)
+                continue;
+            if (slot.offset == end && begin != end) {
                 end += slot_bytes;
-            } else if (slot.offset + slot_bytes == begin) {
+            } else if (slot.offset + slot_bytes == begin && begin != end) {
                 begin = slot.offset;
             } else {
                 if (begin != end && ::madvise(base + begin, end - begin, populate_write) != 0)
@@ -342,8 +358,15 @@ struct LmcacheService::Impl {
                 end = begin + slot_bytes;
             }
         }
-        if (::madvise(base + begin, end - begin, populate_write) != 0)
+        if (begin != end && ::madvise(base + begin, end - begin, populate_write) != 0)
             return errno;
+        for (const auto& slot : slots) {
+            if (slot.flags != kProtoSlotReserved)
+                continue;
+            const size_t idx = slot.offset / slot_bytes;
+            if (idx < populated_slot_count)
+                populated_slots[idx].store(1, std::memory_order_release);
+        }
         return 0;
     }
 
@@ -611,17 +634,19 @@ struct LmcacheService::Impl {
             throw;
         }
         session = supervisor.status();
-        if (fresh)
+        if (fresh) {
             salt_gen = 0;
-        healthy.store(!clearing, std::memory_order_release);
-        stopping = false;
+            reset_populated_slots(supervisor.shm_size() / slot_bytes);
+        }
+        healthy.store(!clearing.load(std::memory_order_acquire), std::memory_order_release);
+        stopping.store(false, std::memory_order_release);
         return true;
     }
 
     void stop_workers() noexcept {
         {
             const std::scoped_lock lk(q_mu);
-            stopping = true;
+            stopping.store(true, std::memory_order_release);
         }
         q_cv.notify_all();
         workers.clear();
@@ -676,7 +701,6 @@ void LmcacheService::info(SglangKvCacheInfoV1* out) const noexcept {
 }
 
 bool LmcacheService::ready() const noexcept {
-    const std::scoped_lock lk(impl_->q_mu);
     return impl_->ready_locked();
 }
 
@@ -802,7 +826,7 @@ int32_t LmcacheService::clear(std::string& err) {
         return err = "LMCache is not active", SGLANG_KVCACHE_ERROR;
     {
         const std::scoped_lock lk(impl_->q_mu);
-        impl_->clearing = true;
+        impl_->clearing.store(true, std::memory_order_release);
     }
     struct ClearGuard {
         Impl& state;
@@ -814,7 +838,7 @@ int32_t LmcacheService::clear(std::string& err) {
         ClearGuard& operator=(ClearGuard&&) = delete;
         ~ClearGuard() {
             const std::scoped_lock lk(state.q_mu);
-            state.clearing = false;
+            state.clearing.store(false, std::memory_order_release);
         }
     };
     const ClearGuard guard{*impl_};
@@ -847,7 +871,8 @@ int32_t LmcacheService::clear(std::string& err) {
     if (result == ClearResult::retry)
         impl_->directory.unpublish_all();
     else
-        impl_->directory.clear();
+        impl_->directory.clear(),
+            impl_->reset_populated_slots(impl_->supervisor.shm_size() / impl_->slot_bytes);
     if (result == ClearResult::uncertain)
         return client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
     if (!impl_->supervisor.alive())

@@ -81,30 +81,36 @@ std::shared_ptr<CUgraphExec_st> capture_ranks(const TargetRanks& ranks, int worl
             std::rethrow_exception(fail);
     });
 }
+void enqueue_rank_attn_commit(const TargetRankState& sr, CommitLayout lay) {
+    const DeviceGuard gr(sr.dev);
+    auto* const s = sr.stream.get();
+    const auto* d = sr.tp_commit_dev.bytes();
+    const auto* pws = reinterpret_cast<const i32*>(d + lay.o0);
+    const auto* pwd = reinterpret_cast<const int64_t*>(d + lay.o1);
+    const auto* pts = reinterpret_cast<const i32*>(d + lay.o2);
+    const auto* ptd = reinterpret_cast<const int64_t*>(d + lay.o3);
+    ck(copy_cache_rows_layers(
+        sr.attn.work.staged_window.data(), pws, pwd, sr.attn.ring.data(), lay.bkt, swa_row_bytes,
+        kLayers, as<int64_t>(lay.bkt) * swa_row_bytes,
+        as<int64_t>(sr.attn.cursors.size()) * attention_window * swa_row_bytes, s));
+    for (sz o = 0; o + 1 < sr.attn.owners.size(); ++o)
+        ck(copy_cache_rows(sr.attn.work.tails[o].data(), pts, ptd, sr.attn.owners[o].saved.data(),
+                           lay.ts_cap, head_width * 4, s)),
+            ck(copy_cache_rows(sr.attn.work.tail_gates[o].data(), pts, ptd,
+                               sr.attn.owners[o].saved_gates.data(), lay.ts_cap, head_width * 4,
+                               s));
+}
 std::shared_ptr<CUgraphExec_st> capture_tp_attn_commit(const TargetRanks& ranks, int world,
                                                        CommitLayout lay) {
     return capture_ranks(ranks, world, [&] {
-        for (int r = 0; r < world; ++r) {
-            const auto& sr = *ranks[r];
-            const DeviceGuard gr(sr.dev);
-            auto* const s = sr.stream.get();
-            const auto* d = sr.tp_commit_dev.bytes();
-            const auto* pws = reinterpret_cast<const i32*>(d + lay.o0);
-            const auto* pwd = reinterpret_cast<const int64_t*>(d + lay.o1);
-            const auto* pts = reinterpret_cast<const i32*>(d + lay.o2);
-            const auto* ptd = reinterpret_cast<const int64_t*>(d + lay.o3);
-            ck(copy_cache_rows_layers(
-                sr.attn.work.staged_window.data(), pws, pwd, sr.attn.ring.data(), lay.bkt,
-                swa_row_bytes, kLayers, as<int64_t>(lay.bkt) * swa_row_bytes,
-                as<int64_t>(sr.attn.cursors.size()) * attention_window * swa_row_bytes, s));
-            for (sz o = 0; o + 1 < sr.attn.owners.size(); ++o)
-                ck(copy_cache_rows(sr.attn.work.tails[o].data(), pts, ptd,
-                                   sr.attn.owners[o].saved.data(), lay.ts_cap, head_width * 4, s)),
-                    ck(copy_cache_rows(sr.attn.work.tail_gates[o].data(), pts, ptd,
-                                       sr.attn.owners[o].saved_gates.data(), lay.ts_cap,
-                                       head_width * 4, s));
-        }
+        for (int r = 0; r < world; ++r)
+            enqueue_rank_attn_commit(*ranks[r], lay);
     });
+}
+std::shared_ptr<CUgraphExec_st> capture_rank_attn_commit(const TargetRankState& sr,
+                                                         CommitLayout lay) {
+    return detail::capture_tp_exec(sr.dev, sr.stream.get(),
+                                   [&] { enqueue_rank_attn_commit(sr, lay); });
 }
 struct TpCommitHost {
     std::array<i32, 384> ws{};
@@ -693,6 +699,48 @@ bool TargetState::try_tp_attn_commit_graph(std::span<const i32> ends, cudaGraphE
                 att.plan.lanes[i].request.prefix_hit,
             };
     }
+    return true;
+}
+bool TargetState::try_rank_attn_commit_graph(TargetRankState& sr, std::span<const i32> ends) {
+    if (!sr.attn.padded_decode || !sr.attn.graph_workspace || !sr.gstorage ||
+        *sr.gstorage != sr.graph_size() || ends.size() != sr.attn.plan.lanes.size())
+        return false;
+    const i32 bkt = sr.attn.plan.rows();
+    if (bkt <= 0 || bkt > 384 || as<sz>(bkt) != sr.attn.plan.window_sources.host.size())
+        return false;
+    const auto lay = commit_layout(bkt);
+    const auto max_lay = commit_layout(384);
+    sr.tp_commit_dev.reserve(sr.dev, max_lay.total);
+    TpCommitHost host{};
+    if (!fill_tp_commit_host(sr.attn, ends, bkt, lay, host))
+        return false;
+    const sz gen = sr.graph_size();
+    auto it =
+        std::ranges::find_if(sr.rank_commit_graphs, [bkt](const auto& g) { return g.rows == bkt; });
+    if (it == sr.rank_commit_graphs.end()) {
+        sr.rank_commit_graphs.push_back({{}, bkt, 0});
+        it = std::prev(sr.rank_commit_graphs.end());
+    }
+    if (!it->exec || it->gen != gen) {
+        it->exec = capture_rank_attn_commit(sr, lay);
+        if (!it->exec)
+            return false;
+        it->gen = gen;
+    }
+    auto* h = sr.attn.staging.acquire({sr.dev, lay.total});
+    std::memcpy(h + lay.o0, host.ws.data(), as<sz>(bkt) * sizeof(i32));
+    std::memcpy(h + lay.o1, host.wd.data(), as<sz>(bkt) * sizeof(int64_t));
+    std::memcpy(h + lay.o2, host.ts.data(), as<sz>(lay.ts_cap) * sizeof(i32));
+    std::memcpy(h + lay.o3, host.td.data(), as<sz>(lay.ts_cap) * sizeof(int64_t));
+    copy_h2d(sr.tp_commit_dev.data(), lay.total, h, sr.stream.get());
+    sr.attn.staging.record(sr.dev, sr.stream.get());
+    ck(cudaGraphLaunch(it->exec.get(), sr.stream.get()));
+    for (sz i = 0; i < ends.size(); ++i)
+        sr.attn.cursors[sr.attn.plan.lanes[i].request.slot] = {
+            ends[i],
+            sr.attn.plan.lanes[i].request.swa_floor,
+            sr.attn.plan.lanes[i].request.prefix_hit,
+        };
     return true;
 }
 }

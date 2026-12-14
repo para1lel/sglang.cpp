@@ -173,4 +173,81 @@ MegaExpertTail mega_expert_tail(std::span<const int> rows, std::span<const int> 
     }
     return best;
 }
+namespace {
+constexpr int kSharedMinOwner = 1024, kSharedMaxDonor = 512, kSharedTile = 128;
+int pick_shared_owner(std::span<const int> rows, const RankInts& gcnt) {
+    int best = -1;
+    for (int o = 0; o < static_cast<int>(rows.size()); ++o) {
+        if (rows[o] <= kSharedMinOwner || rows[o] <= kSharedTile * gcnt[o])
+            continue;
+        if (best < 0 ||
+            static_cast<int64_t>(rows[o]) * gcnt[best] > static_cast<int64_t>(rows[best]) * gcnt[o])
+            best = o;
+    }
+    return best;
+}
+void split_shared_owner(std::span<const int> rows, const RankInts& owner_of, int owner,
+                        std::array<SharedSlice, max_ranks>& out) {
+    const int world = static_cast<int>(rows.size());
+    const int total = rows[owner];
+    RankInts mem{};
+    int m = 0;
+    mem[m++] = owner;
+    for (int r = 0; r < world; ++r)
+        if (owner_of[r] == owner)
+            mem[m++] = r;
+    const int blocks = total / kSharedTile;
+    const int rem = total % kSharedTile;
+    const int base = blocks / m;
+    const int extra = blocks % m;
+    int off = 0;
+    for (int j = 0; j < m; ++j) {
+        const int cnt = ((base + (j < extra ? 1 : 0)) * kSharedTile) + (j == m - 1 ? rem : 0);
+        out[mem[j]] = {owner, off, cnt};
+        off += cnt;
+    }
+}
+}
+SharedPlan plan_shared_split(std::span<const int> rows, int rcap) {
+    const int world = static_cast<int>(rows.size());
+    if (world <= 1 || world > max_ranks || rcap <= kSharedMinOwner)
+        return {};
+    RankInts gcnt{};
+    RankInts owner_of{};
+    owner_of.fill(-1);
+    int n_owners = 0;
+    int n_donors = 0;
+    int max_pre = 0;
+    for (int r = 0; r < world; ++r) {
+        if (rows[r] > rcap)
+            return {};
+        max_pre = std::max(max_pre, rows[r]);
+        if (rows[r] > kSharedMinOwner)
+            gcnt[r] = 1, ++n_owners;
+        else if (rows[r] <= kSharedMaxDonor)
+            ++n_donors;
+    }
+    if (n_owners == 0 || n_donors == 0)
+        return {};
+    for (int d = 0; d < world; ++d) {
+        if (rows[d] > kSharedMaxDonor)
+            continue;
+        if (const int o = pick_shared_owner(rows, gcnt); o >= 0)
+            owner_of[d] = o, ++gcnt[o];
+    }
+    SharedPlan plan{};
+    int max_post = 0;
+    for (int r = 0; r < world; ++r) {
+        if (rows[r] > kSharedMinOwner)
+            split_shared_owner(rows, owner_of, r, plan.slice);
+        else if (rows[r] > kSharedMaxDonor)
+            plan.slice[r] = {r, 0, rows[r]};
+    }
+    for (int r = 0; r < world; ++r)
+        max_post = std::max(max_post, plan.slice[r].rows);
+    if (max_post + 256 >= max_pre)
+        return {};
+    plan.active = true;
+    return plan;
+}
 }

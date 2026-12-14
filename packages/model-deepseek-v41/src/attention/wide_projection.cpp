@@ -64,17 +64,20 @@ void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights, c
 }
 void WideAttentionProjection::reserve() {
     const auto r = static_cast<size_t>(wide_projection_tile);
+    const auto pr = static_cast<size_t>(wide_projection_preq_rows);
     const size_t inter_w = static_cast<size_t>(out_groups_) * output_rank;
     const size_t in_w = std::max(static_cast<size_t>(hidden_width), inter_w);
     const size_t sc_w = std::max(static_cast<size_t>(4096) * out_groups_, in_w) / kScW;
     input_.reserve(device_, r * in_w), scales_.reserve(device_, r * sc_w),
-        intermediate_.reserve(device_, r * inter_w * bf16_bytes);
+        intermediate_.reserve(device_, r * inter_w * bf16_bytes),
+        preq_input_.reserve(device_, pr * hidden_width),
+        preq_scales_.reserve(device_, pr * (hidden_width / kScW));
 }
 MhcFp8Out WideAttentionProjection::fp8_stage() const noexcept {
-    if (!prepared() || input_.data() == nullptr || scales_.data() == nullptr)
+    if (!prepared() || preq_input_.data() == nullptr || preq_scales_.data() == nullptr)
         return {};
-    return MhcFp8Out(static_cast<uint8_t*>(input_.data()), nullptr,
-                     static_cast<uint8_t*>(scales_.data()), nullptr);
+    return MhcFp8Out(static_cast<uint8_t*>(preq_input_.data()), nullptr,
+                     static_cast<uint8_t*>(preq_scales_.data()), nullptr);
 }
 void WideAttentionProjection::project(Matrix w, const WideProjectionBatch& b) const {
     auto* in = static_cast<uint8_t*>(input_.data());
@@ -91,6 +94,14 @@ void WideAttentionProjection::project_prequant_1sm(Matrix w, const WideProjectio
     const auto* in = static_cast<const uint8_t*>(input_.data());
     const auto* sc = static_cast<const uint8_t*>(scales_.data());
     run_wide_gemm({in, sc, to_abi(w), b.output, b.rows, 1, sm_count_, device_}, true, b.stream);
+}
+void WideAttentionProjection::project_prequant_input(Matrix w, const WideProjectionBatch& b,
+                                                     int32_t row_offset, bool use_1sm) const {
+    const auto* in = static_cast<const uint8_t*>(preq_input_.data()) +
+                     (static_cast<size_t>(row_offset) * hidden_width);
+    const auto* sc = static_cast<const uint8_t*>(preq_scales_.data()) +
+                     (static_cast<size_t>(row_offset) * (hidden_width / kScW));
+    run_wide_gemm({in, sc, to_abi(w), b.output, b.rows, 1, sm_count_, device_}, use_1sm, b.stream);
 }
 bool WideAttentionProjection::try_project_1sm(Matrix w, const WideProjectionBatch& b) const {
     int32_t min_rows = 1;
@@ -157,6 +168,7 @@ void WideAttentionProjection::project_output(const WideAttentionWeights& w, cons
                   b.stream);
 }
 size_t WideAttentionProjection::device_bytes() const noexcept {
-    return input_.size() + scales_.size() + intermediate_.size() + weight_scales_.size();
+    return input_.size() + scales_.size() + intermediate_.size() + weight_scales_.size() +
+           preq_input_.size() + preq_scales_.size();
 }
 }

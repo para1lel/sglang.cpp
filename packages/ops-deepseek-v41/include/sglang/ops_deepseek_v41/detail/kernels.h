@@ -20,6 +20,9 @@ cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t
 cudaError_t mhc_launch_shifted_fp8(const SglangOpsDeepSeekMhcShiftedV1* req,
                                    const SglangOpsDeepSeekMhcFp8OutV1* fp8, int32_t with_post,
                                    cudaStream_t s);
+cudaError_t mhc_launch_shifted_large(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                     const SglangOpsDeepSeekMhcFp8OutV1* fp8, int32_t with_post,
+                                     cudaStream_t s);
 int32_t mhc_ar_shifted_supported(int32_t rows) noexcept;
 cudaError_t mhc_launch_ar_shifted(const SglangOpsDeepSeekMhcShiftedV1* req,
                                   const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s);

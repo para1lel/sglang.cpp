@@ -250,6 +250,7 @@ struct FfnRank {
     void* output{};
     const uint16_t* image_mask = nullptr;
     int output_capacity = 0;
+    bool prequantized = false;
 };
 struct FfnRoutes {
     int32_t* ids;
@@ -292,7 +293,8 @@ struct MegaMoeWorkspace {
     void enqueue_rank_capture(int l, int rank, const FfnRank& r,
                               MegaMoePass pass = MegaMoePass::target,
                               bool prequantized = false) const;
-    MhcFp8Out fp8_stage(int rank) const noexcept;
+    int round_cap() const noexcept;
+    MhcFp8Out fp8_stage(int rank, bool dynamic_rows = true) const noexcept;
     void set_req_rows(int rank, cudaStream_t stream, int rows) const;
     void set_launch_pool(const RankLaunchPool* pool) const noexcept;
     static void reserve_routes(const FfnRank& r);

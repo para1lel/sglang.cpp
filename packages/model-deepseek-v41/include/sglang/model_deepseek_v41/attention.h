@@ -7,7 +7,8 @@ inline constexpr int32_t attention_window = 128, query_heads = 64, query_rank = 
                          attention_tile_rows = 384, prefill_projection_min_rows = 17,
                          attention_projection_prefill_rows = 512,
                          attention_projection_wide_rows = 2048, wide_projection_threshold = 512,
-                         wide_projection_tile = 2048, wide_projection_min_rows = 512;
+                         wide_projection_tile = 2048, wide_projection_min_rows = 512,
+                         wide_projection_preq_rows = 6144;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
@@ -34,6 +35,8 @@ struct WideAttentionProjection {
     void project(Matrix w, const WideProjectionBatch& b) const;
     void project_prequant(Matrix w, const WideProjectionBatch& b) const;
     void project_prequant_1sm(Matrix w, const WideProjectionBatch& b) const;
+    void project_prequant_input(Matrix w, const WideProjectionBatch& b, int32_t row_offset,
+                                bool use_1sm) const;
     bool try_project_1sm(Matrix w, const WideProjectionBatch& b) const;
     bool try_project_output_1sm(const WideAttentionWeights& w, const uint8_t* sc,
                                 const WideProjectionBatch& b) const;
@@ -41,7 +44,7 @@ struct WideAttentionProjection {
                         const WideProjectionBatch& b) const;
     size_t device_bytes() const noexcept;
     int device_, sm_count_ = 0, out_groups_ = output_groups;
-    DeviceBuffer input_, weight_scales_, scales_, intermediate_;
+    DeviceBuffer input_, weight_scales_, scales_, intermediate_, preq_input_, preq_scales_;
 };
 struct AttentionLane {
     int32_t slot, begin, end, prefix_hit, swa_floor;

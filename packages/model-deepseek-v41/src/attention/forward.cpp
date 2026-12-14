@@ -95,12 +95,18 @@ void build_window(TargetAttention& s, int32_t layer, const AttentionPlan& b, con
     auto* kv = s.work.attended.bytes();
     auto* pk = s.work.window.bytes();
     if (query != nullptr && prequant) {
-        s.wide_projection.project_prequant_1sm(s.wide_weights[layer].window_kv, {in, kv, n, st});
-        s.wide_projection.project_prequant_1sm(s.wide_weights[layer].query_a, {in, query, n, st});
+        s.wide_projection.project_prequant_input(s.wide_weights[layer].window_kv, {in, kv, n, st},
+                                                 0, true);
+        s.wide_projection.project_prequant_input(s.wide_weights[layer].query_a, {in, query, n, st},
+                                                 0, true);
     } else if (query != nullptr) {
         ck(linear_pair_mxfp8(in, {w.query_a, query}, {w.window_kv, kv}, n,
                              s.work.projection_packed.bytes(), s.work.projection_scales.bytes(),
                              st));
+    } else if (prequant && n >= 24 && w.window_kv.format == WeightFormat::mxfp8 &&
+               s.wide_projection.prepared()) {
+        s.wide_projection.project_prequant_input(s.wide_weights[layer].window_kv, {in, kv, n, st},
+                                                 0, n < kWideMin);
     } else {
         const auto* src = as<const uint8_t*>(in);
         for (int32_t r = 0; r < n;) {
@@ -457,9 +463,18 @@ void run_layer_tiles(TargetAttention& s, const LayerRun& r, cudaStream_t st) {
     for (int32_t first = 0; first < r.rows;) {
         const auto pn = proj_rows(r.tiles, first, r.rows - first);
         const auto off = sz(first) * hidden_width * bf16_bytes;
-        if (!r.joined)
-            project_prefill(s, w.query_a, {src + off, norm, pn, st},
-                            s.wide_weights[r.att.layer].query_a);
+        if (!r.joined) {
+            const bool use_preq = r.io.prequant && s.wide_projection.prepared() &&
+                                  w.query_a.format == WeightFormat::mxfp8 && pn >= 24 &&
+                                  (first % 128 == 0) && (pn % 128 == 0 || first + pn == r.rows);
+            if (use_preq)
+                s.wide_projection.project_prequant_input(s.wide_weights[r.att.layer].query_a,
+                                                         {src + off, norm, pn, st}, first,
+                                                         pn < kWideMin);
+            else
+                project_prefill(s, w.query_a, {src + off, norm, pn, st},
+                                s.wide_weights[r.att.layer].query_a);
+        }
         ck(rms_norm(norm, w.query_norm, norm, pn, query_rank, rms_epsilon, st));
         const bool wide_q = s.wide_projection.enabled(r.rows) && pn >= kWideMin;
         if (wide_q)
@@ -533,7 +548,7 @@ void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st
         throw std::logic_error("Invalid retained target attention decode plan or workspace");
     if (write_win) {
         build_window(*this, layer, b, io.input, st, joined ? work.query_a.bytes() : nullptr,
-                     prequant_pair);
+                     joined ? prequant_pair : io.prequant);
         if (owner >= 0 && layer == kv_owner_layers[owner])
             append_cache(*this, owner, io.input, st);
     }

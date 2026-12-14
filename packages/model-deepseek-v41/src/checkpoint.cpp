@@ -161,26 +161,30 @@ int parse_layer_idx(std::string_view name) noexcept {
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), id);
     return (ec == std::errc{} && end != s.data() + s.size() && *end == '.') ? id : -1;
 }
-std::optional<PackedExpertCopy> packed_expert(std::string_view name, int expert, int local,
-                                              int routed_inter, int shared_inter) {
+struct PackedExpertSpec {
+    int expert, local, ep, routed_inter, shared_inter;
+};
+std::optional<PackedExpertCopy> packed_expert(std::string_view name, PackedExpertSpec s) {
     if ((!name.starts_with("layers.") && !name.starts_with("mtp.")) || !name.ends_with(".weight"))
         return {};
     const auto at = name.find(".ffn.");
     if (at == std::string_view::npos ||
-        (expert < 0 && !name.substr(at).starts_with(".ffn.shared_experts.")))
+        (s.expert < 0 && !name.substr(at).starts_with(".ffn.shared_experts.")))
         return {};
-    const int loc = expert < 0 ? -1 : expert % local;
+    const int loc = s.expert < 0 ? -1 : s.expert / std::max(1, s.ep);
     if (name.ends_with(".w3.weight"))
         return PackedExpertCopy{
-            name.substr(0, at), loc, local, routed_inter, shared_inter, ExpertProjection::up,
+            name.substr(0, at), loc, s.local, s.routed_inter, s.shared_inter, ExpertProjection::up,
         };
     if (name.ends_with(".w2.weight"))
         return PackedExpertCopy{
-            name.substr(0, at), loc, local, routed_inter, shared_inter, ExpertProjection::down,
+            name.substr(0, at),     loc, s.local, s.routed_inter, s.shared_inter,
+            ExpertProjection::down,
         };
     if (name.ends_with(".w1.weight"))
         return PackedExpertCopy{
-            name.substr(0, at), loc, local, routed_inter, shared_inter, ExpertProjection::gate,
+            name.substr(0, at),     loc, s.local, s.routed_inter, s.shared_inter,
+            ExpertProjection::gate,
         };
     throw std::invalid_argument("Invalid packed expert: " + std::string(name));
 }
@@ -390,14 +394,14 @@ void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string
     const int ex = expert_index(name);
     const int exs = (name.starts_with("mtp.") ? 128 : 384) / par.ep;
     const int lid = parse_layer_idx(name);
-    const auto pk0 = packed_expert(name, ex, exs, 2304, 2304);
+    const auto pk0 = packed_expert(name, {ex, exs, par.ep, 2304, 2304});
     if (pk0) {
         const bool dn = pk0->projection == ExpertProjection::down;
         if (fmt != (ex < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4) ||
             w.rows != (dn ? hidden_width : 2304) || cols != (dn ? 2304 : hidden_width))
             throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
     }
-    const int owner = (ex < 0 || par.ep == 1) ? -1 : ex / exs;
+    const int owner = (ex < 0 || par.ep == 1) ? -1 : ex % par.ep;
     const int world = world_size(par);
     for (int r = 0; r < world; ++r) {
         if (owner >= 0 && owner != r)

@@ -165,7 +165,7 @@ void TargetRankState::embed_tokens(i32 n, std::span<const ImageSlice> imgs) {
     ck(mhc_expand(work.in.data(), work.res.data(), ptr<float>(work.fmix), n, kH, s));
     const auto& w = layers.front().attention;
     const MhcFp8Out fp8 =
-        n <= wide_projection_tile ? attn.wide_projection.fp8_stage() : MhcFp8Out{};
+        n <= wide_projection_preq_rows ? attn.wide_projection.fp8_stage() : MhcFp8Out{};
     l0_preq = mhc_shifted_fp8(w,
                               {
                                   work.res.data(),
@@ -344,8 +344,8 @@ void TargetRankState::forward_attn(i32 l, i32 n, bool pad, bool ret, bool fused_
     if (draft && l >= kTap0)
         ck(mhc_mean(work.res.data(), work.taps[l - kTap0].data(), n, kH, kH, stream.get()));
     if (l > 0) {
-        const bool can_preq =
-            n <= wide_projection_tile && (pad || l != kUpper || attn.upper.retained_rows.empty());
+        const bool can_preq = n <= wide_projection_preq_rows &&
+                              (pad || l != kUpper || attn.upper.retained_rows.empty());
         const MhcFp8Out fp8 = can_preq ? attn.wide_projection.fp8_stage() : MhcFp8Out{};
         const MhcPrenormBatch mb{
             work.res.data(), ptr<float>(work.fmix),     ptr<float>(work.amix), work.in.data(), n,
@@ -367,7 +367,7 @@ void TargetRankState::forward_attn(i32 l, i32 n, bool pad, bool ret, bool fused_
             input_mhc(layers[l].attention, true, true, n);
         }
     }
-    if (!pad && l == kUpper)
+    if (!pad && l == kUpper && !attn.upper.retained_rows.empty())
         compact_upper(), preq = false;
     attn.forward_layer(l, {work.in.data(), work.out.data(), preq}, stream.get(), ret);
 }
@@ -501,6 +501,7 @@ void TargetState::apply_engram(i32 l) const {
 }
 FfnRank TargetState::run_layer_attn(TargetRankState& r, TargetLayerSlot slot) {
     const bool ret = slot.ret_dec;
+    bool preq = false;
     if (r.rows != 0) {
         const DeviceGuard g(r.dev);
         const auto n = std::max(slot.brow, r.rows);
@@ -510,8 +511,13 @@ FfnRank TargetState::run_layer_attn(TargetRankState& r, TargetLayerSlot slot) {
                                               slot.brow != 0,
                                               r.draft != nullptr,
                                           });
-        r.forward_attn(slot.layer, n, slot.brow != 0, ret, fp),
-            r.prepare_ffn(slot.layer, std::max(slot.brow, r.rows));
+        r.forward_attn(slot.layer, n, slot.brow != 0, ret, fp);
+        const auto fn = std::max(slot.brow, r.rows);
+        if (r.mega_ffn != nullptr && slot.brow == 0 && fn == r.rows &&
+            fn <= r.mega_ffn->round_cap())
+            preq = r.prepare_ffn_fp8(slot.layer, fn, r.mega_ffn->fp8_stage(r.rank, false));
+        else
+            r.prepare_ffn(slot.layer, fn);
     }
     return {
         &r.layers[slot.layer].weights,
@@ -523,6 +529,7 @@ FfnRank TargetState::run_layer_attn(TargetRankState& r, TargetLayerSlot slot) {
         r.work.out.data(),
         r.has_img ? ptr<uint16_t>(r.img_rows) : nullptr,
         slot.layer < kUpper ? as<int>(r.work.out.size() / kRow) : 0,
+        preq,
     };
 }
 bool TargetState::try_launch_fused_graph(const TargetForwardPrep& p) const {

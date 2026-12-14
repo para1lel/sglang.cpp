@@ -34,6 +34,34 @@ void record_ar_cb(const void* ctx, int32_t two_shot) noexcept {
 constexpr sz align16(sz n) noexcept {
     return (n + 15U) & ~sz{15U};
 }
+struct TpEagerFfnSpec {
+    i32 layer, post_n, brow;
+    bool fused_ffn;
+};
+FfnRank prepare_tp_eager_ffn(TargetRankState& s, const MegaMoeWorkspace* mega_ffn,
+                             TpEagerFfnSpec sp) {
+    const DeviceGuard g(s.dev);
+    bool preq = false;
+    if (!sp.fused_ffn) {
+        if (mega_ffn != nullptr && sp.brow == 0 && sp.post_n == s.rows &&
+            sp.post_n <= mega_ffn->round_cap())
+            preq = s.prepare_ffn_fp8(sp.layer, sp.post_n, mega_ffn->fp8_stage(s.rank, false));
+        else
+            s.prepare_ffn(sp.layer, sp.post_n);
+    }
+    return {
+        &s.layers[sp.layer].weights,
+        &s.ffn,
+        s.dev,
+        s.stream.get(),
+        s.rows,
+        s.work.in.data(),
+        s.work.out.data(),
+        s.has_img ? ptr<uint16_t>(s.img_rows) : nullptr,
+        sp.layer < kUpper ? as<int>(s.work.out.size() / kRow) : 0,
+        preq,
+    };
+}
 struct CommitLayout {
     sz o0, o1, o2, o3, total;
     i32 bkt, ts_cap;
@@ -271,9 +299,9 @@ void TargetState::enqueue_tp_body(i32 n, bool ret, const SglangGpuCaptureV2* cap
             tp_allreduce(n, cap);
         for (int r = 0; r < world_size; ++r) {
             const DeviceGuard gr(ranks[r]->dev);
-            if (!fused_ffn)
-                ranks[r]->prepare_ffn(l, n);
-            mega_ffn->enqueue_rank_capture(l, r, ranks[r]->make_ffn(l, n));
+            const bool preq = !fused_ffn && ranks[r]->prepare_ffn_fp8(l, n, mega_ffn->fp8_stage(r));
+            mega_ffn->enqueue_rank_capture(l, r, ranks[r]->make_ffn(l, n), MegaMoePass::target,
+                                           preq);
         }
         const bool fuse_next = target_can_fuse_ffn_post({l, n, true, r0.draft != nullptr});
         if (fuse_next && can_fuse_ar_mhc(n) &&
@@ -435,21 +463,8 @@ void TargetState::run_tp_eager_layers(const TargetForwardPrep& p) const {
             tp_allreduce(post_n, nullptr);
         std::array<FfnRank, kMaxRanks> ffn{};
         par_ranks(pool.get(), world_size, [&](int r) {
-            auto& s = *ranks[r];
-            const DeviceGuard g(s.dev);
-            if (!fused_ffn)
-                s.prepare_ffn(l, post_n);
-            ffn[r] = {
-                &s.layers[l].weights,
-                &s.ffn,
-                s.dev,
-                s.stream.get(),
-                s.rows,
-                s.work.in.data(),
-                s.work.out.data(),
-                s.has_img ? ptr<uint16_t>(s.img_rows) : nullptr,
-                l < kUpper ? as<int>(s.work.out.size() / kRow) : 0,
-            };
+            ffn[r] =
+                prepare_tp_eager_ffn(*ranks[r], mega_ffn.get(), {l, post_n, p.brows[0], fused_ffn});
         });
         mega_ffn->forward(l, std::span(ffn).first(as<sz>(world_size)));
         const bool fuse_next =

@@ -949,6 +949,8 @@ cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t
                                cudaStream_t s) {
     if (req == nullptr || !ok_rows(req->rows) || req->packed == nullptr)
         return cudaErrorInvalidValue;
+    if (req->rows >= 2048 || (with_post == 0 && req->rows >= 1024))
+        return mhc_launch_shifted_large(req, nullptr, with_post, s);
     const MhcPrenormBatch b{req->residual, req->previous, req->current, req->input, req->rows};
     const ShiftedW sw{req->scale, req->base, req->norm, as<const uint4*>(req->packed)};
     const dim3 blk(kThreads);
@@ -973,6 +975,8 @@ cudaError_t mhc_launch_shifted_fp8(const SglangOpsDeepSeekMhcShiftedV1* req,
         return mhc_launch_shifted(req, with_post, s);
     if (req == nullptr || !ok_rows(req->rows) || req->packed == nullptr)
         return cudaErrorInvalidValue;
+    if (req->rows >= 2048 || (with_post == 0 && req->rows >= 1024))
+        return mhc_launch_shifted_large(req, fp8, with_post, s);
     const MhcPrenormBatch b{req->residual, req->previous, req->current, req->input, req->rows};
     const ShiftedW sw{req->scale, req->base, req->norm, as<const uint4*>(req->packed)};
     const MhcFp8Out out{fp8->values, fp8->row_scales, fp8->swizzled_scales, fp8->req_rows};

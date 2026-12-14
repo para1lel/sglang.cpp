@@ -20,15 +20,9 @@ using megamoe_detail::MegaExpertTail;
 using megamoe_detail::PeerTable;
 using megamoe_detail::RankArena;
 using megamoe_detail::SlotMeta;
-constexpr int capacity = 4096;
-constexpr int sm_count = target_mega_sms;
-constexpr int target_experts = 384;
-constexpr int target_top_k = 6;
-constexpr int draft_experts = 128;
-constexpr int draft_top_k = 3;
-constexpr int scale_width = 32;
-constexpr int scale_rows = 128;
-constexpr int max_graph_rows = 384;
+constexpr int capacity = 4096, sm_count = target_mega_sms, target_experts = 384, target_top_k = 6,
+              draft_experts = 128, draft_top_k = 3, scale_width = 32, scale_rows = 128,
+              max_graph_rows = 384;
 constexpr size_t output_row_bytes = size_t{hidden_width} * sizeof(__nv_bfloat16);
 constexpr std::array target_graph_buckets{
     0, 8, 16, 32, 48, 60, 64, 72, 84, 96, 144, 168, 192, 216, 240, 264, 288, 312, 336, 384,
@@ -195,19 +189,14 @@ struct RankBuffer {
     int device = -1;
     DeviceBuffer data;
     RankArena arena{};
-    cudaEvent_t transfer = nullptr;
-    cudaEvent_t shared_fork = nullptr;
-    cudaEvent_t quant_done = nullptr;
-    cudaEvent_t shared_join = nullptr;
+    cudaEvent_t transfer = nullptr, shared_fork = nullptr, quant_done = nullptr,
+                shared_join = nullptr;
     cudaStream_t shared_stream = nullptr;
     int32_t* pinned_table = nullptr;
     mutable int32_t last_req_rows = -1;
 };
 struct GraphKey {
-    const void* input;
-    const void* output;
-    const void* routing;
-    const void* logits;
+    const void *input, *output, *routing, *logits;
     int bucket;
     bool operator==(const GraphKey&) const = default;
 };
@@ -349,9 +338,10 @@ class MegaMoeWorkspace::State {
     };
     megamoe_detail::CombineConfig combine_cfg(int rank, const LayerBinding& w,
                                               CombineSpec sp) const noexcept {
+        static_cast<void>(w);
         const bool tep = local_only() && parallel.ep > 1;
-        const int eb = tep ? rank * w.local_experts : 0;
-        const int ee = tep ? eb + w.local_experts : sp.experts;
+        const int eb = tep ? rank : 0;
+        const int ee = tep ? -parallel.ep : sp.experts;
         return {sp.out_offset, sp.top_k, eb, ee, sp.dyn};
     }
     template <int Experts, int TopK>
@@ -442,7 +432,7 @@ class MegaMoeWorkspace::State {
         const auto& a = buffers[rank].arena;
         const auto [l1, l2] =
             routed_ops<Experts, TopK>(rank, w, r.device, use_2sm, est_active_rows);
-        const int base_ex = parallel.ep == 1 ? 0 : rank * w.local_experts;
+        const int base_ex = parallel.ep > 1 ? -parallel.ep : 0;
         megamoe_detail::launch_barrier_plan_gather(
             peers, a, bar, {rank, w.local_experts, TopK, base_ex, w.routed_inter, local_only()},
             small_disp, r.stream);
@@ -635,10 +625,35 @@ class MegaMoeWorkspace::State {
                 combine_cfg(i, desc[i], {sl.output, TopK, Experts, false}), ranks[i].stream);
         });
     }
+    void kick_shared_stream(int i, const LayerBinding& w, const FfnRank& r, int rows) const {
+        const auto& buf = buffers[i];
+        check_cuda(cudaStreamWaitEvent(buf.shared_stream, buf.shared_fork, 0));
+        launch_shared_rank(i, w, r, rows, buf.shared_stream, false);
+        check_cuda(cudaEventRecord(buf.shared_join, buf.shared_stream));
+    }
+    template <int TopK>
+    void stage_round_rank(int i, const LayerBinding& w, std::span<const FfnRank> ranks,
+                          const std::array<FfnRoutes, max_ranks>& routes, const MegaExpertSlice& sl,
+                          bool single_round) const {
+        const auto& r = ranks[i];
+        const auto& buf = buffers[i];
+        if (!single_round || sl.source != i || sl.first != 0 || !r.prequantized) {
+            const auto& src = ranks[sl.source];
+            const bool copy_rt = !single_round;
+            megamoe_detail::launch_stage_quantize(
+                src.input, copy_rt ? routes[sl.source].ids : nullptr,
+                copy_rt ? routes[sl.source].weights : nullptr, buf.arena,
+                {sl.rows, sl.first, TopK, false, copy_rt}, r.stream);
+        }
+        if (sl.rows <= 512)
+            check_cuda(cudaEventRecord(buf.shared_fork, r.stream)),
+                kick_shared_stream(i, w, r, sl.rows);
+    }
     template <int Experts, int TopK>
     void forward_round(const LayerDesc& desc, std::span<const FfnRank> ranks,
                        const std::array<FfnRoutes, max_ranks>& routes,
-                       const std::array<MegaExpertSlice, max_ranks>& slices) const {
+                       const std::array<MegaExpertSlice, max_ranks>& slices,
+                       bool single_round = false) const {
         int total = 0;
         std::array<int, max_ranks> sl_rows{};
         for (int i = 0; i < world; ++i)
@@ -659,28 +674,17 @@ class MegaMoeWorkspace::State {
             const auto& buf = buffers[i];
             const DeviceGuard guard(r.device);
             const bool early_shared = sl.rows != 0 && sl.rows <= 512;
-            if (sl.rows != 0) {
-                const auto& src = ranks[sl.source];
-                megamoe_detail::launch_stage_quantize(
-                    src.input, routes[sl.source].ids, routes[sl.source].weights, buf.arena,
-                    {sl.rows, sl.first, TopK, false, true}, r.stream);
-                check_cuda(cudaEventRecord(buf.shared_fork, r.stream));
-                if (early_shared) {
-                    check_cuda(cudaStreamWaitEvent(buf.shared_stream, buf.shared_fork, 0));
-                    launch_shared_rank(i, desc[i], r, sl.rows, buf.shared_stream, false);
-                    check_cuda(cudaEventRecord(buf.shared_join, buf.shared_stream));
-                }
-            }
+            if (sl.rows != 0)
+                stage_round_rank<TopK>(i, desc[i], ranks, routes, sl, single_round);
             launch_routed_rank<Experts, TopK>(i, desc[i], r, peers, {false, sl.rows}, use_2sm,
                                               active, small_disp);
+            if (sl.rows != 0 && !early_shared && !sh_plan.active)
+                check_cuda(cudaEventRecord(buf.shared_fork, r.stream));
             if (!local_only())
                 megamoe_detail::launch_p2p_barrier(peers, i, buf.arena, false, -1, r.stream);
             if (sl.rows != 0 && (early_shared || !sh_plan.active)) {
-                if (!early_shared) {
-                    check_cuda(cudaStreamWaitEvent(buf.shared_stream, buf.shared_fork, 0));
-                    launch_shared_rank(i, desc[i], r, sl.rows, buf.shared_stream, false);
-                    check_cuda(cudaEventRecord(buf.shared_join, buf.shared_stream));
-                }
+                if (!early_shared)
+                    kick_shared_stream(i, desc[i], r, sl.rows);
                 check_cuda(cudaStreamWaitEvent(r.stream, buf.shared_join, 0));
                 megamoe_detail::launch_combine_reduce(
                     buf.arena, r.output, sl.rows,
@@ -754,17 +758,23 @@ class MegaMoeWorkspace::State {
         std::array<FfnRoutes, max_ranks> routes{};
         std::array<int, max_ranks> rows{};
         std::array<int, max_ranks> cap{};
+        bool single = true;
+        for (int i = 0; i < world; ++i)
+            rows[i] = ranks[i].rows, cap[i] = ranks[i].output_capacity,
+            single = single && rows[i] <= round_cap;
         par_ranks(pool, world, [&](int i) {
             const auto& r = ranks[i];
-            rows[i] = r.rows;
-            cap[i] = r.output_capacity;
             if (r.rows != 0) {
                 const DeviceGuard guard(r.device);
-                auto* ids = static_cast<int32_t*>(r.workspace->routing.data());
-                routes[i] = {
-                    ids,
-                    reinterpret_cast<float*>(ids + (static_cast<size_t>(r.rows) * TopK)),
-                };
+                if (single) {
+                    routes[i] = {buffers[i].arena.peer_topk_idx, buffers[i].arena.peer_topk_w};
+                } else {
+                    auto* ids = static_cast<int32_t*>(r.workspace->routing.data());
+                    routes[i] = {
+                        ids,
+                        reinterpret_cast<float*>(ids + (static_cast<size_t>(r.rows) * TopK)),
+                    };
+                }
                 launch_ffn_gate(r, routes[i]);
             }
         });
@@ -774,7 +784,7 @@ class MegaMoeWorkspace::State {
                 const int cnt = std::clamp(rows[0] - s, 0, round_cap);
                 for (int r = 0; r < world; ++r)
                     slices[r] = {r, s, cnt, s};
-                forward_round<Experts, TopK>(desc, ranks, routes, slices);
+                forward_round<Experts, TopK>(desc, ranks, routes, slices, single);
             }
             return;
         }
@@ -785,7 +795,7 @@ class MegaMoeWorkspace::State {
             const int limit = std::min(round_cap, tail.first - s);
             for (int r = 0; r < world; ++r)
                 slices[r] = {r, s, std::clamp(rows[r] - s, 0, limit), s};
-            forward_round<Experts, TopK>(desc, ranks, routes, slices);
+            forward_round<Experts, TopK>(desc, ranks, routes, slices, single);
         }
         if (tail.rounds != 0)
             forward_tail<Experts, TopK>(desc, ranks, routes, tail);
@@ -880,11 +890,14 @@ void MegaMoeWorkspace::enqueue_rank_capture(int layer, int rank, const FfnRank& 
         state_->enqueue_rank_capture<target_experts, target_top_k>(
             rank, state_->target_desc.at(layer)[rank], r, r.rows, peers, prequantized);
 }
-MhcFp8Out MegaMoeWorkspace::fp8_stage(int rank) const noexcept {
+int MegaMoeWorkspace::round_cap() const noexcept {
+    return state_ ? state_->round_cap : 0;
+}
+MhcFp8Out MegaMoeWorkspace::fp8_stage(int rank, bool dynamic_rows) const noexcept {
     if (!state_ || rank < 0 || rank >= state_->world)
         return {};
     const auto& a = state_->buffers[rank].arena;
-    return {a.peer_x_fp8, a.peer_x_sf, a.shared_x_sf, a.req_rows};
+    return {a.peer_x_fp8, a.peer_x_sf, a.shared_x_sf, dynamic_rows ? a.req_rows : nullptr};
 }
 void MegaMoeWorkspace::set_req_rows(int rank, cudaStream_t stream, int rows) const {
     if (rows < 0 || rows > max_graph_rows)

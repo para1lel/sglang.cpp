@@ -8,6 +8,7 @@
 #define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
 #define SGLANG_OPS_DEEPSEEK_V41_ABI_V4 UINT32_C(4)
 #define SGLANG_OPS_DEEPSEEK_V41_ABI_V5 UINT32_C(5)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V6 UINT32_C(6)
 #ifdef __cplusplus
     #define SGLANG_OPS_DS_VOID
 #else
@@ -89,6 +90,7 @@ typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #define SGLANG_OPS_DEEPSEEK_KV_OWNERS INT32_C(4)
 #define SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES UINT32_C(64)
 #define SGLANG_OPS_DEEPSEEK_KV_PAGE_BYTES UINT32_C(227840)
+#define SGLANG_OPS_DEEPSEEK_UNIQUE_TOK_BYTES UINT32_C(36)
 struct SglangOpsDeepSeekGemmCacheV1;
 struct SglangOpsDeepSeekMatrixV1 {
     const void* data;
@@ -321,11 +323,14 @@ struct SglangOpsDeepSeekRankArenaV1 {
     void* cutlass_ws;
     size_t cutlass_ws_bytes;
     size_t total_bytes;
+    void* unique_toks;
+    uint32_t* total_unique;
 };
 struct SglangOpsDeepSeekPeerTableV1 {
     const uint8_t* x_fp8[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const uint8_t* x_sf[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const int32_t* topk_idx[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    const float* topk_w[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     void* combine_buf[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     uint64_t* barrier_flags[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const int32_t* staged_rows[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
@@ -390,6 +395,8 @@ struct SglangOpsDeepSeekDispatchConfigV1 {
 struct SglangOpsDeepSeekScatterConfigV1 {
     int32_t top_k;
     int32_t small_batch;
+    int32_t dedup_ep_ranks;
+    int32_t self;
 };
 struct SglangOpsDeepSeekCombineConfigV1 {
     int32_t out_offset;
@@ -397,6 +404,7 @@ struct SglangOpsDeepSeekCombineConfigV1 {
     int32_t expert_begin;
     int32_t expert_end;
     int32_t dynamic_rows;
+    int32_t dedup_ep_ranks;
 };
 struct SglangOpsDeepSeekGateLaunchV1 {
     const void* input;

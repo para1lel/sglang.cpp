@@ -88,11 +88,14 @@ struct RankArena {
     void* cutlass_ws;
     size_t cutlass_ws_bytes;
     size_t total_bytes;
+    void* unique_toks;
+    uint32_t* total_unique;
 };
 struct PeerTable {
     std::array<const uint8_t*, max_ranks> x_fp8;
     std::array<const uint8_t*, max_ranks> x_sf;
     std::array<const int32_t*, max_ranks> topk_idx;
+    std::array<const float*, max_ranks> topk_w;
     std::array<__nv_bfloat16*, max_ranks> combine_buf;
     std::array<uint64_t*, max_ranks> barrier_flags;
     std::array<const int32_t*, max_ranks> staged_rows;
@@ -117,12 +120,19 @@ struct DispatchConfig {
     int routed_inter;
     bool local_only;
 };
+struct ScatterConfig {
+    int top_k;
+    bool small_batch;
+    int dedup_ep_ranks;
+    int self;
+};
 struct CombineConfig {
     int out_offset;
     int top_k;
     int expert_begin;
     int expert_end;
     bool dynamic_rows;
+    int dedup_ep_ranks;
 };
 GemmCache* create_gemm_cache();
 void destroy_gemm_cache(GemmCache* cache) noexcept;
@@ -143,8 +153,8 @@ void launch_swiglu_requant_routed(const RankArena& arena, int inter, bool small_
                                   cudaStream_t stream);
 void launch_swiglu_requant_shared(const RankArena& arena, int rows, int inter, bool dynamic_rows,
                                   cudaStream_t stream);
-void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, int top_k,
-                           bool small_batch, cudaStream_t stream);
+void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, ScatterConfig cfg,
+                           cudaStream_t stream);
 void launch_combine_reduce(const RankArena& arena, void* out, int rows, CombineConfig cfg,
                            cudaStream_t stream);
 }

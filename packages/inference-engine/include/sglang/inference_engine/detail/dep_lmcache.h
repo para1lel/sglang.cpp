@@ -67,6 +67,8 @@ class DepLmcache {
     void tick_offload_age_staged(int rank, cache::DepPageCache& cache,
                                  std::vector<DepStagedOffload>& out);
     void dispatch_offload_batch(std::vector<DepStagedOffload>& batch);
+    void stage_flush_offload_rank(int rank, cache::DepPageCache& cache,
+                                  std::vector<DepStagedOffload>& out);
     void flush_offload_rank(int rank, cache::DepPageCache& cache);
     void discard_pending_offloads(int rank, cache::DepPageCache& cache) noexcept;
     void submit_load(DepLoadRequest req);

@@ -171,6 +171,8 @@ SglangOpsDeepSeekRankArenaV1 to_abi(const megamoe_detail::RankArena& a) noexcept
         a.cutlass_ws,
         a.cutlass_ws_bytes,
         a.total_bytes,
+        a.unique_toks,
+        a.total_unique,
     };
 }
 SglangOpsDeepSeekPeerTableV1 to_abi(const megamoe_detail::PeerTable& p) noexcept {
@@ -179,6 +181,7 @@ SglangOpsDeepSeekPeerTableV1 to_abi(const megamoe_detail::PeerTable& p) noexcept
         out.x_fp8[i] = p.x_fp8[i];
         out.x_sf[i] = p.x_sf[i];
         out.topk_idx[i] = p.topk_idx[i];
+        out.topk_w[i] = p.topk_w[i];
         out.combine_buf[i] = p.combine_buf[i];
         out.barrier_flags[i] = p.barrier_flags[i];
         out.staged_rows[i] = p.staged_rows[i];
@@ -215,7 +218,7 @@ SglangOpsDeepSeekSharedGemmOpV1 to_abi(const megamoe_detail::SharedGemmOp& op) n
 }
 }
 void bind_ops_deepseek_v41(const SglangOpsDeepSeekV41V1* api) {
-    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V5 ||
+    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V6 ||
         api->struct_size != sizeof(SglangOpsDeepSeekV41V1) ||
         api->sampling_engram.engram_gather_host == nullptr ||
         api->mhc.mhc_launch_shifted_fp8 == nullptr)
@@ -600,18 +603,24 @@ void launch_swiglu_requant_shared(const RankArena& arena, int rows, int inter, b
     check_cuda(
         ops().megamoe.launch_swiglu_requant_shared(&a, rows, inter, dynamic_rows ? 1 : 0, stream));
 }
-void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, int top_k,
-                           bool small_batch, cudaStream_t stream) {
+void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, ScatterConfig cfg,
+                           cudaStream_t stream) {
     const auto p = to_abi(peers);
     const auto a = to_abi(arena);
-    const SglangOpsDeepSeekScatterConfigV1 cfg{top_k, small_batch ? 1 : 0};
-    check_cuda(ops().megamoe.launch_scatter_routed(&p, &a, cfg, stream));
+    const SglangOpsDeepSeekScatterConfigV1 c{
+        cfg.top_k,
+        cfg.small_batch ? 1 : 0,
+        cfg.dedup_ep_ranks,
+        cfg.self,
+    };
+    check_cuda(ops().megamoe.launch_scatter_routed(&p, &a, c, stream));
 }
 void launch_combine_reduce(const RankArena& arena, void* out, int rows, CombineConfig cfg,
                            cudaStream_t stream) {
     const auto a = to_abi(arena);
     const SglangOpsDeepSeekCombineConfigV1 c{
-        cfg.out_offset, cfg.top_k, cfg.expert_begin, cfg.expert_end, cfg.dynamic_rows ? 1 : 0,
+        cfg.out_offset,           cfg.top_k,          cfg.expert_begin, cfg.expert_end,
+        cfg.dynamic_rows ? 1 : 0, cfg.dedup_ep_ranks,
     };
     check_cuda(ops().megamoe.launch_combine_reduce(&a, out, rows, c, stream));
 }

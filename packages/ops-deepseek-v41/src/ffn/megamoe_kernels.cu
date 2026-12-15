@@ -842,6 +842,8 @@ cudaError_t launch_barrier_plan_gather(const PeerTable* peers, const RankArena* 
         ((peers->ep_ranks != 2 && peers->ep_ranks != 4 && peers->ep_ranks != 8) || cfg.self < 0 ||
          cfg.self >= peers->ep_ranks))
         return cudaErrorInvalidValue;
+    if (cfg.local_only == 0 && (arena->unique_toks != nullptr || arena->total_unique != nullptr))
+        return launch_barrier_plan_gather_dedup(peers, arena, bar, cfg, small_batch, stream);
     if (small_batch == 0) {
         barrier_zero_multi<<<1, 512, 0, stream>>>(*peers, *arena, bar, cfg);
         if (const auto e = cudaGetLastError(); e != cudaSuccess)
@@ -885,15 +887,19 @@ cudaError_t launch_swiglu_requant_shared(const RankArena* arena, int32_t rows, i
 cudaError_t launch_scatter_routed(const PeerTable* peers, const RankArena* arena,
                                   SglangOpsDeepSeekScatterConfigV1 cfg, cudaStream_t stream) {
     static_cast<void>(cfg.small_batch);
-    if (peers == nullptr || arena == nullptr)
+    if (peers == nullptr || arena == nullptr || cfg.dedup_ep_ranks < 0)
         return cudaErrorInvalidValue;
+    if (cfg.dedup_ep_ranks > 0)
+        return launch_scatter_routed_dedup(peers, arena, cfg, stream);
     return launch_pdl(scatter_routed_p2p, dim3(gather_v8_blocks), dim3(gather_v8_threads), stream,
                       *peers, *arena, cfg.top_k);
 }
 cudaError_t launch_combine_reduce(const RankArena* arena, void* out, int32_t rows,
                                   CombineConfig cfg, cudaStream_t stream) {
-    if (arena == nullptr)
+    if (arena == nullptr || cfg.dedup_ep_ranks < 0)
         return cudaErrorInvalidValue;
+    if (cfg.dedup_ep_ranks > 0)
+        return launch_combine_reduce_dedup(arena, out, rows, cfg, stream);
     if (cfg.expert_end < 0) {
         const int ep = -cfg.expert_end;
         if ((ep != 2 && ep != 4 && ep != 8) || cfg.expert_begin < 0 || cfg.expert_begin >= ep)

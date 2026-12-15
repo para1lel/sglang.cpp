@@ -87,6 +87,8 @@ class DepPageCache {
                        int end, std::span<const DepMediaSpan> media);
     void release(DepPageLease& lease);
     void reset();
+    uint64_t page_generation(int id) const noexcept;
+    bool revalidate_prefix(DepPrefix& pf, uint64_t tail_gen, bool detached = false) const noexcept;
     DepCacheStats stats() const noexcept;
 
   private:

@@ -91,6 +91,17 @@ cudaError_t launch_scatter_routed(const SglangOpsDeepSeekPeerTableV1* peers,
 cudaError_t launch_combine_reduce(const SglangOpsDeepSeekRankArenaV1* arena, void* out,
                                   int32_t rows, SglangOpsDeepSeekCombineConfigV1 cfg,
                                   cudaStream_t s);
+cudaError_t launch_barrier_plan_gather_dedup(const SglangOpsDeepSeekPeerTableV1* peers,
+                                             const SglangOpsDeepSeekRankArenaV1* arena,
+                                             SglangOpsDeepSeekBarrierSpecV1 bar,
+                                             SglangOpsDeepSeekDispatchConfigV1 cfg,
+                                             int32_t small_batch, cudaStream_t s);
+cudaError_t launch_scatter_routed_dedup(const SglangOpsDeepSeekPeerTableV1* peers,
+                                        const SglangOpsDeepSeekRankArenaV1* arena,
+                                        SglangOpsDeepSeekScatterConfigV1 cfg, cudaStream_t s);
+cudaError_t launch_combine_reduce_dedup(const SglangOpsDeepSeekRankArenaV1* arena, void* out,
+                                        int32_t rows, SglangOpsDeepSeekCombineConfigV1 cfg,
+                                        cudaStream_t s);
 int32_t gate_split_count(int32_t rows, int32_t is_target) noexcept;
 cudaError_t gate_launch(const SglangOpsDeepSeekGateLaunchV1* req, cudaStream_t s);
 cudaError_t add_graph_switch_branch(cudaGraph_t graph, const int32_t* active, int32_t target,

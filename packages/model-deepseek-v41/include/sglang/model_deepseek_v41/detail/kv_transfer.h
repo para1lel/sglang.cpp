@@ -36,6 +36,7 @@ struct KvTransferPool {
     int32_t export_async(KvTransferSpec spec, SglangErrorV1* err);
     int32_t import_async(KvTransferSpec spec, SglangErrorV1* err);
     int32_t wait(KvWaitSpec spec, int32_t* ready_out, SglangErrorV1* err);
+    void record_compute_ready(int32_t gpu_idx);
     void quiesce();
     size_t device_bytes() const noexcept;
     std::shared_ptr<KvTransferImpl> impl_;

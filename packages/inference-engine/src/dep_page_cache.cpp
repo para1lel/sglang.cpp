@@ -644,6 +644,35 @@ void DepPageCache::reset() {
         p = Page{};
     d.stats.resident_pages = 0, ++d.stats.epoch;
 }
+uint64_t DepPageCache::page_generation(int id) const noexcept {
+    const auto& d = *impl_;
+    if (id < 0 || id >= static_cast<int>(d.pages.size()) || !d.pages[id].rec)
+        return 0;
+    return d.pages[id].rec->gen;
+}
+bool DepPageCache::revalidate_prefix(DepPrefix& pf, uint64_t tail_gen,
+                                     bool detached) const noexcept {
+    if (pf.pages == 0)
+        return pf.tail == -1 && pf.unpinned == 0;
+    const auto& d = *impl_;
+    if (pf.tail < 0 || pf.tail >= static_cast<int>(d.pages.size()))
+        return false;
+    const auto& tail_rec = d.pages[pf.tail].rec;
+    if (!tail_rec || tail_rec->detached != detached || tail_rec->gen != tail_gen)
+        return false;
+    int unpinned = 0;
+    int cur = pf.tail;
+    for (int i = 0; i < pf.pages; ++i) {
+        if (cur < 0 || cur >= static_cast<int>(d.pages.size()) || !d.pages[cur].rec)
+            return false;
+        unpinned += static_cast<int>(d.pages[cur].pins == 0);
+        cur = d.pages[cur].rec->parent;
+    }
+    if (cur != -1)
+        return false;
+    pf.unpinned = unpinned;
+    return true;
+}
 DepCacheStats DepPageCache::stats() const noexcept {
     return impl_->stats;
 }

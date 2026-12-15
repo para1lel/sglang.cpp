@@ -19,8 +19,8 @@
 namespace {
 namespace detail = sglang::engine::detail;
 using Location = std::source_location;
-constexpr detail::PrefillCapArgs mixed{4, 32768, true, {1, 1}};
-constexpr detail::PrefillCapArgs wide{4, 32768, true, {3, 3}};
+constexpr detail::PrefillCapArgs mixed{2, 32768, true, {0, 0}};
+constexpr detail::PrefillCapArgs wide{2, 32768, true, {2, 2}};
 constexpr int decoder = sglang::engine::kMaxDepLanes - 1;
 constexpr int decode_phase = SGLANG_MODEL_DEP_PHASE_DECODE;
 constexpr int prefill_phase = SGLANG_MODEL_DEP_PHASE_PREFILL;
@@ -168,7 +168,8 @@ struct Planner : Requests {
     void plan(detail::DepWave& wave) {
         for (int r = 0; r < wave.rank_count; ++r)
             detail::dep_plan_decode(ranks[r], r, wave, opt);
-        detail::dep_complete_plan(ranks, wave, opt, debt, hold);
+        detail::dep_complete_plan(std::span(ranks).first(static_cast<std::size_t>(wave.rank_count)),
+                                  wave, opt, debt, hold);
     }
     void commit(const detail::DepWave& wave) {
         for (int r = 0; r < wave.rank_count; ++r) {
@@ -262,7 +263,7 @@ void continuous_fitting_arrivals(ArrivalCase input) {
     std::array<int, 2> bypassed{};
     for (int wave = 1; wave <= input.both_by; ++wave) {
         s.admit({wave - 1, 4096});
-        detail::DepWave w(4);
+        detail::DepWave w(2);
         detail::dep_plan_prefill(s.rank, 0, w, 4096, true);
         expect(w.plans[0].lane_count == 1 && w.pre == 4096, "Lost a mixed service opportunity");
         const auto& span = w.lanes[0][0];
@@ -323,9 +324,7 @@ void saturated_predecessors(std::initializer_list<Blocker> jobs, int short_by) {
         p.attach(rank, {job.lane, job.length});
         waves = std::max(waves, job.finish_by);
     }
-    for (const int r : {1, 2})
-        p.attach(p.ranks[r], {0, 327680});
-    p.decode(3, 0);
+    p.decode(1, 0);
     constexpr int tiny = sglang::engine::kMaxDepLanes - 1;
     std::array<int, sglang::engine::kMaxDepLanes> bypassed{};
     for (int wave = 1; wave <= waves; ++wave) {
@@ -335,7 +334,7 @@ void saturated_predecessors(std::initializer_list<Blocker> jobs, int short_by) {
         const int arrival = static_cast<int>(slot - rank.lanes.begin());
         expect(arrival < 60, "Sustained arrivals exhausted the available lanes");
         p.attach(rank, {arrival, 4096});
-        detail::DepWave w(4);
+        detail::DepWave w(2);
         p.plan(w);
         expect(w.dec == 1 && w.rows[0] == 4096, "Mixed service stalled under sustained arrivals");
         check_bypasses(rank, w, jobs, bypassed);
@@ -356,7 +355,7 @@ void one_row_refund() {
     s.admit({4, 4095});
     s.wave({{4, 0, 4095}, {9, 0, 1}}, wide);
     s.admit({5, 2});
-    detail::DepWave w(4);
+    detail::DepWave w(2);
     detail::dep_plan_prefill(s.rank, 0, w, 4096, true);
     const auto& first = w.lanes[0][0];
     expect(w.width == 1 && first.lane == 9 && first.begin == 1 && first.end == 4097,
@@ -387,10 +386,10 @@ void available_after_decode() {
     s.fitting_arrivals(6);
     s.admit({3, 8193});
     s.wave({{3, 0, 4096}}, wide);
-    s.wave({{3, 4096, 6150}}, {4, 2054, true, {3, 3}});
+    s.wave({{3, 4096, 6150}}, {2, 2054, true, {2, 2}});
     s.admit({decoder, 64});
     s.wave({{decoder, 64, 70}, {3, 6150, 8192}});
-    s.wave({{decoder, 70, 76}}, {4, 6, true, {1, 1}});
+    s.wave({{decoder, 70, 76}}, {2, 6, true, {1, 1}});
     s.wave({{decoder, 76, 82}, {2, 0, 2042}});
     s.wave({{decoder, 82, 88}, {3, 8192, 8193}, {2, 2042, 4083}});
 }
@@ -499,9 +498,9 @@ void pressure_boundaries() {
     mixed_pressure({{30000, 2048, 0, 0}, 1, 3072, 1, 1});
     mixed_pressure({{30000, 2049, 0, 0}, 2, 3072, 1, 0});
     mixed_pressure({{30000, 1, 1, 0}, 1, 3072, 1, 1});
-    mixed_pressure({{30000, 30000, 1, 0}, 2, 3072, 1, 0});
+    mixed_pressure({{30000, 30000, 1, 0}, 2, 6144, 1, 0});
     mixed_pressure({{30000, 30000, 30000, 0}, 3, 6144, 1, 0});
-    mixed_pressure({{30000, 1, 1, 30000}, 2, 3072, 1, 0});
+    mixed_pressure({{30000, 1, 1, 30000}, 2, 6144, 1, 0});
     mixed_pressure({{30000, 30000, 1, 30000}, 3, 6144, 1, 0});
     mixed_pressure({{30000, 30000, 30000, 30000}, 4, 6144, 1, 0});
     mixed_pressure({{30000, 2048, 2048, 0}, 1, 3072, 1, 1});

@@ -335,19 +335,24 @@ void dep4_legacy_quantile_cap_and_hold_threshold() {
     expect(p1.quantile_rows(4) == 0 && detail::dep_prefill_cap({4, 32768, true, p1}) == 2048,
            "Single straggler rank inflated DEP4 cap");
     h.attach({1, 0}, 5000);
+    detail::PrefillPressure p2;
+    for (const auto& rk : h.ranks)
+        p2.add(rk);
+    expect(p2.quantile_rows(4) == 5000 && detail::dep_prefill_cap({4, 32768, true, p2}) == 5120,
+           "DEP4 2-rank upper-median quantile cap failed");
+    h.attach({1, 1}, 4000);
+    detail::PrefillPressure p2_hi;
+    for (const auto& rk : h.ranks)
+        p2_hi.add(rk);
+    expect(p2_hi.quantile_rows(4) == 9000 &&
+               detail::dep_prefill_cap({4, 32768, true, p2_hi}) == 6144,
+           "DEP4 2-rank quantile cap did not reach 6144 ceiling");
     h.attach({2, 0}, 5000);
     detail::PrefillPressure p3;
     for (const auto& rk : h.ranks)
         p3.add(rk);
-    expect(p3.quantile_rows(4) == 5000 && detail::dep_prefill_cap({4, 32768, true, p3}) == 5120,
+    expect(p3.quantile_rows(4) == 9000 && detail::dep_prefill_cap({4, 32768, true, p3}) == 6144,
            "DEP4 3-rank quantile cap failed");
-    h.attach({1, 1}, 4000);
-    h.attach({2, 1}, 4000);
-    detail::PrefillPressure p_hi;
-    for (const auto& rk : h.ranks)
-        p_hi.add(rk);
-    expect(detail::dep_prefill_cap({4, 32768, true, p_hi}) == 6144,
-           "DEP4 quantile cap did not reach 6144 ceiling");
     int debt = 0;
     int hold = 0;
     expect(!detail::dep_decide_skip_prefill(4, 55, {1, 1}, debt, hold),
@@ -356,6 +361,36 @@ void dep4_legacy_quantile_cap_and_hold_threshold() {
            "DEP4 legacy did not hold at 56 decodes");
     expect(detail::dep_next_decode_debt({0, 100, 4, 6144, 4}) == 5,
            "DEP4 legacy decode debt exceeded 5");
+}
+
+void dep4_bypass_limit_and_wave_snapshot() {
+    Harness h(4);
+    h.opt.mixed_prefill_cap = 4096;
+    h.add_decoder({1, 0});
+    auto& oldest = h.attach({0, 60}, 65536);
+    for (int wave = 0; wave < 64; ++wave) {
+        h.attach({0, 0}, 4096);
+        h.plan();
+        expect(h.wave.plans[0].lane_count == 1 && h.wave.lanes[0][0].lane == 0,
+               "DEP4 blocked short arrival before 524288 bypass debt limit");
+        h.commit();
+    }
+    expect(oldest.bypass_debt == 524288 && oldest.pos == 0,
+           "DEP4 bypass debt did not reach 524288");
+    h.attach({0, 0}, 4096);
+    h.plan();
+    expect(h.wave.plans[0].lane_count == 1 && h.wave.lanes[0][0].lane == 60,
+           "DEP4 did not serve oldest job once 524288 bypass debt saturated");
+    h.wave.snapshot_pages();
+    const auto& ln = h.wave.lanes[0][0];
+    const auto orig = oldest.lease.pages;
+    expect(ln.pages != orig.data() && ln.page_count == orig.size(),
+           "DepWave::snapshot_pages did not detach page buffer from job lease");
+    expect(std::equal(orig.begin(), orig.end(), ln.pages),
+           "DepWave::snapshot_pages corrupted copied page IDs");
+    oldest.lease.pages.assign(orig.size(), -1);
+    expect(std::equal(orig.begin(), orig.end(), ln.pages),
+           "Mutating job lease altered snapshotted wave pages");
 }
 }
 
@@ -369,6 +404,7 @@ int main() {
         balanced_vs_straggler_flush_dep8();
         balanced_vs_straggler_flush_dep4();
         dep4_legacy_quantile_cap_and_hold_threshold();
+        dep4_bypass_limit_and_wave_snapshot();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "dep_cadence.cpp:" << error.what() << '\n';

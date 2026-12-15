@@ -743,8 +743,10 @@ int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept 
         return avg_x16 <= 128 ? 2 : 0;
     if (avg_x16 <= 96)
         return 2;
-    if (avg_x16 <= 384)
+    if (avg_x16 <= 192)
         return 3;
+    if (avg_x16 <= 384)
+        return 4;
     return 0;
 }
 int32_t prepare_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, SglangErrorV1* err) {
@@ -755,6 +757,7 @@ int32_t prepare_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, Sglang
         return -1;
     if (!ensure_smem_attr<8, 2, 2, 2, 3>(op.device, err) ||
         !ensure_smem_attr<16, 3, 1, 2, 3>(op.device, err) ||
+        !ensure_smem_attr<32, 3, 1, 2, 3>(op.device, err) ||
         !ensure_smem_attr<56, 3, 1, 2, 3>(op.device, err))
         return -1;
     return 0;
@@ -765,6 +768,8 @@ int32_t launch_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, int32_t
         return launch_small_n_impl<8, 2, 2, 2, 3>(op, stream, err);
     if (mode == 2)
         return launch_small_n_impl<16, 3, 1, 2, 3>(op, stream, err);
+    if (mode == 3)
+        return launch_small_n_impl<32, 3, 1, 2, 3>(op, stream, err);
     return launch_small_n_impl<56, 3, 1, 2, 3>(op, stream, err);
 }
 }

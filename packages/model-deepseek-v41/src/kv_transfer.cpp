@@ -107,6 +107,7 @@ struct DeviceEvent {
 struct GpuXferChannel {
     int dev = 0;
     std::mutex enqueue_mu;
+    std::mutex ready_mu;
     DeviceStream xfer_stream;
     DeviceEvent compute_done;
     DeviceBuffer dev_flat;
@@ -196,8 +197,12 @@ struct KvTransferImpl {
     explicit KvTransferImpl(TargetState& st)
         : target(st), dp_ranks(st.parallel.dp), world(st.world_size),
           tp_replicated(st.parallel.tp > 1) {
-        for (int g = 0; g < world; ++g)
+        for (int g = 0; g < world; ++g) {
             channels[g] = std::make_unique<GpuXferChannel>(st.ranks[g]->dev);
+            const DeviceGuard guard(channels[g]->dev);
+            check_cuda(cudaEventRecord(channels[g]->compute_done.ev, st.ranks[g]->stream.get()),
+                       "cudaEventRecord(kv_ready_init)");
+        }
         const size_t total = static_cast<size_t>(dp_ranks) * kv_staging_slots_per_rank;
         slots.resize(total);
         for (int32_t r = 0; r < dp_ranks; ++r) {
@@ -264,8 +269,10 @@ struct KvTransferImpl {
             const std::scoped_lock enq_lock(ch.enqueue_mu);
             const DeviceGuard guard(ch.dev);
             cudaStream_t xs = ch.xfer_stream.get();
-            check_cuda(cudaEventRecord(ch.compute_done.ev, rk.stream.get()), "cudaEventRecord");
-            check_cuda(cudaStreamWaitEvent(xs, ch.compute_done.ev, 0), "cudaStreamWaitEvent");
+            {
+                const std::scoped_lock ready_lock(ch.ready_mu);
+                check_cuda(cudaStreamWaitEvent(xs, ch.compute_done.ev, 0), "cudaStreamWaitEvent");
+            }
             for (int o = 0; o < SGLANG_OPS_DEEPSEEK_KV_OWNERS; ++o) {
                 req.global_ptrs[o] = rk.attn.owners[o].global.data();
                 req.key_ptrs[o] = rk.attn.owners[o].keys.data();
@@ -505,6 +512,15 @@ struct KvTransferImpl {
             return set_err(err, kErr, e.what());
         }
     }
+    void record_compute_ready(int32_t gpu_idx) {
+        if (gpu_idx < 0 || gpu_idx >= world || !channels[gpu_idx] || !target.ranks[gpu_idx])
+            return;
+        auto& ch = *channels[gpu_idx];
+        const std::scoped_lock ready_lock(ch.ready_mu);
+        const DeviceGuard guard(ch.dev);
+        check_cuda(cudaEventRecord(ch.compute_done.ev, target.ranks[gpu_idx]->stream.get()),
+                   "cudaEventRecord(kv_ready)");
+    }
     void quiesce() {
         for (int g = 0; g < world; ++g)
             if (channels[g])
@@ -536,6 +552,9 @@ int32_t KvTransferPool::import_async(KvTransferSpec spec, SglangErrorV1* err) {
 }
 int32_t KvTransferPool::wait(KvWaitSpec spec, int32_t* ready_out, SglangErrorV1* err) {
     return impl_->wait(spec, ready_out, err);
+}
+void KvTransferPool::record_compute_ready(int32_t gpu_idx) {
+    impl_->record_compute_ready(gpu_idx);
 }
 void KvTransferPool::quiesce() {
     impl_->quiesce();

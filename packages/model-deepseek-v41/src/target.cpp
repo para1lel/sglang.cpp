@@ -834,61 +834,9 @@ std::span<const float> TargetModel::read_sample_logits(SampleLogitSlice slice) {
     copy_d2h(r.fb_scores.get(), bytes, r.s_log.data(), r.stream.get()), r.stream.synchronize();
     return {as<const float*>(r.fb_scores.get()), kV};
 }
-void TargetModel::commit(i32 rank, std::span<const i32> ends,
-                         std::span<const TargetContext> contexts) {
-    if (state_->parallel.tp > 1) {
-        const int world = state_->world_size;
-        std::array<std::array<DraftContext, lane_limit>, kMaxRanks> pending{};
-        std::array<std::span<const DraftContext>, kMaxRanks> spans{};
-        std::array<DraftModel*, kMaxRanks> drafts{};
-        const bool has_draft = state_->ranks[0]->draft != nullptr;
-        cudaGraphExec_t ctx_exec = nullptr;
-        const auto d_span = std::span(drafts).first(as<sz>(world));
-        const auto s_span = std::span(spans).first(as<sz>(world));
-        if (has_draft) {
-            for (int rk = 0; rk < world; ++rk) {
-                auto& r = *state_->ranks[rk];
-                sz count = 0;
-                for (const auto& c : contexts) {
-                    if (c.count == 0)
-                        continue;
-                    const i32 skip = std::max(c.count - draft_window, 0);
-                    const auto ret = r.attn.upper.retained_row(c.row + skip);
-                    std::array<const void*, 3> views{};
-                    for (sz t = 0; t < 3; ++t)
-                        views[t] = r.work.taps[t].bytes() + (as<sz>(ret) * kRow);
-                    pending[rk][count++] = {views, c.lane, c.position + skip, c.count - skip};
-                }
-                spans[rk] = {pending[rk].data(), count}, drafts[rk] = r.draft.get();
-            }
-            ctx_exec = DraftModel::prepare_tp_record_context(
-                d_span, s_span, state_->ranks[0]->gstorage.has_value());
-        }
-        if (state_->try_tp_attn_commit_graph(ends, ctx_exec)) {
-            if (has_draft && ctx_exec == nullptr)
-                DraftModel::record_context_tp(d_span, s_span, false);
-            return;
-        }
-        for (int rk = 0; rk < world; ++rk) {
-            auto& r = *state_->ranks[rk];
-            const DeviceGuard g(r.dev);
-            r.attn.commit(ends, r.stream.get());
-        }
-        if (has_draft) {
-            if (ctx_exec != nullptr)
-                DraftModel::launch_tp_record_context(d_span, ctx_exec);
-            else
-                DraftModel::record_context_tp(d_span, s_span, false);
-        }
-        return;
-    }
-    auto& r = *state_->ranks[rank];
-    const DeviceGuard g(r.dev);
-    if (!TargetState::try_rank_attn_commit_graph(r, ends))
-        r.attn.commit(ends, r.stream.get());
-    if (!r.draft)
-        return;
-    std::array<DraftContext, lane_limit> pending{};
+namespace {
+sz build_draft_contexts(const TargetRankState& r, std::span<const TargetContext> contexts,
+                        std::array<DraftContext, lane_limit>& pending) {
     sz count = 0;
     for (const auto& c : contexts) {
         if (c.count == 0)
@@ -900,6 +848,63 @@ void TargetModel::commit(i32 rank, std::span<const i32> ends,
             views[t] = r.work.taps[t].bytes() + (as<sz>(ret) * kRow);
         pending[count++] = {views, c.lane, c.position + skip, c.count - skip};
     }
+    return count;
+}
+void commit_tp_ranks(TargetState& st, std::span<const i32> ends,
+                     std::span<const TargetContext> contexts) {
+    const int world = st.world_size;
+    std::array<std::array<DraftContext, lane_limit>, kMaxRanks> pending{};
+    std::array<std::span<const DraftContext>, kMaxRanks> spans{};
+    std::array<DraftModel*, kMaxRanks> drafts{};
+    const bool has_draft = st.ranks[0]->draft != nullptr;
+    cudaGraphExec_t ctx_exec = nullptr;
+    const auto d_span = std::span(drafts).first(as<sz>(world));
+    const auto s_span = std::span(spans).first(as<sz>(world));
+    if (has_draft) {
+        for (int rk = 0; rk < world; ++rk) {
+            const auto& r = *st.ranks[rk];
+            const sz count = build_draft_contexts(r, contexts, pending[rk]);
+            spans[rk] = {pending[rk].data(), count}, drafts[rk] = r.draft.get();
+        }
+        ctx_exec = DraftModel::prepare_tp_record_context(d_span, s_span,
+                                                         st.ranks[0]->gstorage.has_value());
+    }
+    if (st.try_tp_attn_commit_graph(ends, ctx_exec)) {
+        if (has_draft && ctx_exec == nullptr)
+            DraftModel::record_context_tp(d_span, s_span, false);
+        return;
+    }
+    for (int rk = 0; rk < world; ++rk) {
+        auto& r = *st.ranks[rk];
+        const DeviceGuard g(r.dev);
+        r.attn.commit(ends, r.stream.get());
+    }
+    if (!has_draft)
+        return;
+    if (ctx_exec != nullptr)
+        DraftModel::launch_tp_record_context(d_span, ctx_exec);
+    else
+        DraftModel::record_context_tp(d_span, s_span, false);
+}
+}
+void TargetModel::commit(i32 rank, std::span<const i32> ends,
+                         std::span<const TargetContext> contexts) {
+    if (state_->parallel.tp > 1) {
+        commit_tp_ranks(*state_, ends, contexts);
+        if (state_->kv_xfer)
+            state_->kv_xfer->record_compute_ready(0);
+        return;
+    }
+    auto& r = *state_->ranks[rank];
+    const DeviceGuard g(r.dev);
+    if (!TargetState::try_rank_attn_commit_graph(r, ends))
+        r.attn.commit(ends, r.stream.get());
+    if (state_->kv_xfer)
+        state_->kv_xfer->record_compute_ready(rank);
+    if (!r.draft)
+        return;
+    std::array<DraftContext, lane_limit> pending{};
+    const sz count = build_draft_contexts(r, contexts, pending);
     r.draft->record_context({pending.data(), count});
 }
 void TargetModel::restore_media_root(MediaRootRestore rr) {

@@ -1,6 +1,7 @@
 #pragma once
 #include "sglang/abi/model.h"
 #include "sglang/inference_engine/dep_page_cache.h"
+#include "sglang/inference_engine/detail/dep_lmcache.h"
 #include "sglang/inference_engine/detail/engine.h"
 #include <array>
 #include <atomic>
@@ -103,6 +104,13 @@ struct DepJob {
     bool claimed = false;
     bool retired = false;
     bool lmcache_attempted = false;
+    cache::DepMediaMatch preprobe_match{};
+    std::uint64_t preprobe_tail_gen = 0;
+    std::uint64_t preprobe_epoch = 0;
+    std::uint64_t preprobe_stores = 0;
+    std::uint64_t preprobe_evictions = 0;
+    bool preprobed = false;
+    bool preprobe_lmcache_checked = false;
 };
 using DepTicket = std::vector<std::shared_ptr<DepJob>>;
 struct DepRank {
@@ -135,14 +143,86 @@ struct DepWave {
     explicit DepWave(int n);
     void reset(int n) noexcept;
     void add(int r, const DepJob& j, int ph, int end);
-    std::array<std::array<SglangModelDepLanePlanV2, kMaxDepLanes>, kDepRanks> lanes;
+    void snapshot_pages();
+    std::array<std::array<SglangModelDepLanePlanV2, kMaxDepLanes>, kDepRanks> lanes{};
     DepPlans plans{};
     std::array<int, kDepRanks> rows{};
+    std::vector<int32_t> page_ids;
     int rank_count = kDepRanks;
     int width = 0;
     int pre = 0;
     int dec = 0;
 };
+struct DepGpuWaveResult {
+    std::uint64_t elapsed_ns = 0;
+    EngineService::Clock::time_point done_at;
+    std::exception_ptr err;
+};
+class DepGpuLauncher {
+  public:
+    explicit DepGpuLauncher(DepModel& model);
+    ~DepGpuLauncher();
+    DepGpuLauncher(const DepGpuLauncher&) = delete;
+    DepGpuLauncher& operator=(const DepGpuLauncher&) = delete;
+    DepGpuLauncher(DepGpuLauncher&&) = delete;
+    DepGpuLauncher& operator=(DepGpuLauncher&&) = delete;
+    void launch(std::uint64_t seq, const DepPlans& plans, int rank_count, DepSteps& steps);
+    DepGpuWaveResult wait();
+    bool is_done() const noexcept;
+    void stop() noexcept;
+
+  private:
+    void run();
+    DepModel& model_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stopping_ = false;
+    bool busy_ = false;
+    std::atomic<bool> done_{false};
+    std::uint64_t seq_ = 0;
+    const DepPlans* plans_ = nullptr;
+    int rank_count_ = 0;
+    DepSteps* steps_ = nullptr;
+    DepGpuWaveResult result_{};
+    std::jthread thread_;
+};
+void dep_fail_rank(DepRank& rank, const std::exception_ptr& err);
+void dep_finish_cancelled_waiter(DepRank& rank, DepJob& job);
+void dep_remove_rank_waiters(DepRank& rank);
+bool dep_needs_publish(const DepJob& job, bool prefix_cache_enabled) noexcept;
+bool dep_revalidate_match(const DepRank& rk, const DepJob& j, cache::DepMediaMatch& match) noexcept;
+void dep_validate_prompt_tokens(const EnginePrompt& in);
+void dep_enqueue_prepared(DepRank& o, const std::shared_ptr<DepJob>& j, int max_waiting);
+void dep_cancel_closing(std::span<DepRank> ranks);
+void dep_validate_commit(const SglangModelDepLanePlanV2& ln, const DepStep& res);
+void dep_publish_task_item(DepRank& rk, DepJob& j, int commit_end, bool prefix_cache_enabled,
+                           std::vector<cache::DepPublishedPage>* wave_new,
+                           std::vector<std::size_t>* wave_ends);
+void dep_handle_completed_load(DepRank& rk, DepLoadDone& ld, bool closing_or_failed);
+bool dep_try_stage_lmcache_at(DepLmcache* lmcache, int r, DepRank& rk,
+                              std::list<std::shared_ptr<DepJob>>::iterator it,
+                              const cache::DepPrefix& local, bool c);
+void dep_finish_admit(DepRank& rk, EngineMetrics& cnt, const std::shared_ptr<DepJob>& j,
+                      std::shared_ptr<DepJob>*& slot, std::shared_ptr<DepJob>* end);
+struct DepPreProbeArgs {
+    DepLmcache* lmcache = nullptr;
+    const DepGpuLauncher* launcher = nullptr;
+    int rank = 0;
+    int max_lanes = 0;
+    bool wave_inflight = false;
+};
+bool dep_pre_probe_rank(DepRank& rk, DepPreProbeArgs args);
+struct DepMetricsArgs {
+    const EngineMetrics* cnt = nullptr;
+    const SchedulerOptions* opt = nullptr;
+    std::span<const DepRank> ranks;
+    int dp_ranks = 1;
+    std::uint64_t epoch = 0;
+    std::uint64_t waves = 0;
+    std::uint64_t all_waves = 0;
+};
+void dep_fill_metrics_locked(EngineMetrics& out, DepMetricsArgs args, int& staging_active);
+void dep_drain_ticket(const DepTicket& ticket);
 struct DebtInput {
     int debt = 0;
     int dec_lanes = 0;
@@ -176,7 +256,7 @@ struct CadencePolicy {
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
 void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt);
-void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode);
+void dep_plan_prefill(const DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode);
 void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& opt,
                        int& decode_debt, int& pre_hold);
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;

@@ -48,7 +48,8 @@ std::shared_ptr<CUgraphExec_st> capture_tp_exec(int32_t dev, cudaStream_t s,
 }
 inline constexpr std::array engram_layers{1, 14};
 inline constexpr std::array<uint32_t, engram_layers.size()> engram_rows{384006168, 384016682};
-inline constexpr int engram_background_ctas = 24;
+inline constexpr int engram_background_ctas = 12, engram_l14_prefetch_ctas = 6,
+                     engram_l1_small_ctas = 8, engram_l1_large_ctas = 12;
 void check_cuda(cudaError_t r);
 void check_cuda(cudaError_t r, std::string_view op);
 void copy_h2d(void* d, size_t n, const void* s, cudaStream_t st);

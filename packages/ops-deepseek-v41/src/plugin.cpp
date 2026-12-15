@@ -213,7 +213,7 @@ cudaError_t w_launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* a
     return launch_swiglu_requant_routed(arena, inter, s, small_batch);
 }
 constexpr SglangOpsDeepSeekV41V1 kOpsApi{
-    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V5,
+    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V6,
     .struct_size = sizeof(SglangOpsDeepSeekV41V1),
     .linear =
         {

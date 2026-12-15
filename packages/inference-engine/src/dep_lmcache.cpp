@@ -280,6 +280,54 @@ struct DepLmcache::Impl {
         }
         return false;
     }
+    struct LoadProgress {
+        uint32_t offset = 0;
+        bool had_error = false;
+    };
+    bool load_chunk(const DepLoadRequest& req, const std::vector<uint32_t>& u32_ids, uint32_t total,
+                    LoadProgress& prog) const {
+        const uint32_t want = std::min(total - prog.offset, kMaxChunkPages);
+        SglangModelKvStagingV2 staging{};
+        if (!acquire_staging_for_load(req.rank, want, req, staging)) {
+            prog.had_error = !(stopping.load(std::memory_order_acquire) ||
+                               (req.is_cancelled && req.is_cancelled()));
+            return false;
+        }
+        const uint32_t chunk = std::min(want, staging.max_pages);
+        const SglangKvLoadReqV1 lreq{
+            req.keys.data() + prog.offset,
+            staging.host_ptr,
+            chunk,
+            static_cast<uint32_t>(cache::dep_page_bytes),
+            kLoadTimeoutMs,
+            0,
+        };
+        uint32_t got = 0;
+        SglangErrorV1 err{};
+        const int32_t lrc = kv.api->load_sync(kv.ctx, &lreq, &got, &err);
+        if (lrc != SGLANG_KVCACHE_OK || got == 0) {
+            model.kv_staging_release(staging.handle);
+            if (lrc != SGLANG_KVCACHE_OK && lrc != SGLANG_KVCACHE_NOT_FOUND)
+                prog.had_error = true;
+            return false;
+        }
+        got = std::min(got, chunk);
+        SglangErrorV1 ierr{};
+        const int32_t irc = model.kv_pages_import_async(req.rank, u32_ids.data() + prog.offset, got,
+                                                        staging.handle, &ierr);
+        int32_t ready = 0;
+        SglangErrorV1 werr{};
+        const int32_t wrc = irc == SGLANG_MODEL_V2_OK
+                                ? model.kv_transfer_wait(staging.handle, -1, &ready, &werr)
+                                : irc;
+        model.kv_staging_release(staging.handle);
+        if (irc != SGLANG_MODEL_V2_OK || wrc != SGLANG_MODEL_V2_OK || ready == 0) {
+            prog.had_error = true;
+            return false;
+        }
+        prog.offset += got;
+        return got == chunk;
+    }
     DepLoadDone execute_load(DepLoadRequest& req) {
         DepLoadDone done{};
         done.rank = req.rank;
@@ -291,59 +339,20 @@ struct DepLmcache::Impl {
         std::vector<uint32_t> u32_ids(done.phys_ids.size());
         for (std::size_t i = 0; i < done.phys_ids.size(); ++i)
             u32_ids[i] = static_cast<uint32_t>(done.phys_ids[i]);
-        uint32_t offset = 0;
-        while (offset < total) {
+        LoadProgress prog{};
+        while (prog.offset < total) {
             if (stopping.load(std::memory_order_acquire) ||
                 (req.is_cancelled && req.is_cancelled()))
                 break;
-            const uint32_t want = std::min(total - offset, kMaxChunkPages);
-            SglangModelKvStagingV2 staging{};
-            if (!acquire_staging_for_load(req.rank, want, req, staging)) {
-                done.had_error = !(stopping.load(std::memory_order_acquire) ||
-                                   (req.is_cancelled && req.is_cancelled()));
-                break;
-            }
-            const uint32_t chunk = std::min(want, staging.max_pages);
-            const SglangKvLoadReqV1 lreq{
-                req.keys.data() + offset,
-                staging.host_ptr,
-                chunk,
-                static_cast<uint32_t>(cache::dep_page_bytes),
-                kLoadTimeoutMs,
-                0,
-            };
-            uint32_t got = 0;
-            SglangErrorV1 err{};
-            const int32_t lrc = kv.api->load_sync(kv.ctx, &lreq, &got, &err);
-            if (lrc != SGLANG_KVCACHE_OK || got == 0) {
-                model.kv_staging_release(staging.handle);
-                if (lrc != SGLANG_KVCACHE_OK && lrc != SGLANG_KVCACHE_NOT_FOUND)
-                    done.had_error = true;
-                break;
-            }
-            got = std::min(got, chunk);
-            SglangErrorV1 ierr{};
-            const int32_t irc = model.kv_pages_import_async(req.rank, u32_ids.data() + offset, got,
-                                                            staging.handle, &ierr);
-            int32_t ready = 0;
-            SglangErrorV1 werr{};
-            const int32_t wrc = irc == SGLANG_MODEL_V2_OK
-                                    ? model.kv_transfer_wait(staging.handle, -1, &ready, &werr)
-                                    : irc;
-            model.kv_staging_release(staging.handle);
-            if (irc != SGLANG_MODEL_V2_OK || wrc != SGLANG_MODEL_V2_OK || ready == 0) {
-                done.had_error = true;
-                break;
-            }
-            offset += got;
-            if (got < chunk)
+            if (!load_chunk(req, u32_ids, total, prog))
                 break;
         }
-        for (uint32_t i = 0; i < offset; ++i)
+        done.had_error = prog.had_error;
+        for (uint32_t i = 0; i < prog.offset; ++i)
             dedup.mark_known(req.keys[i]);
-        done.loaded_pages = static_cast<int>(offset);
-        load_hit_pages.fetch_add(offset, std::memory_order_relaxed);
-        load_miss_pages.fetch_add(total - offset, std::memory_order_relaxed);
+        done.loaded_pages = static_cast<int>(prog.offset);
+        load_hit_pages.fetch_add(prog.offset, std::memory_order_relaxed);
+        load_miss_pages.fetch_add(total - prog.offset, std::memory_order_relaxed);
         if (done.had_error)
             load_errors.fetch_add(1, std::memory_order_relaxed);
         return done;
@@ -755,6 +764,12 @@ void DepLmcache::dispatch_offload_batch(std::vector<DepStagedOffload>& batch) {
     for (auto& chunk : batch)
         impl_->dispatch_staged_chunk(chunk);
     batch.clear();
+}
+void DepLmcache::stage_flush_offload_rank(int rank, cache::DepPageCache& cache,
+                                          std::vector<DepStagedOffload>& out) {
+    if (!impl_->active)
+        return;
+    impl_->stage_rank(rank, cache, out);
 }
 void DepLmcache::flush_offload_rank(int rank, cache::DepPageCache& cache) {
     if (!impl_->active)

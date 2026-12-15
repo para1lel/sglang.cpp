@@ -286,6 +286,7 @@ void DepWave::reset(int n) noexcept {
     width = 0;
     pre = 0;
     dec = 0;
+    page_ids.clear();
     for (int r = 0; r < n; ++r) {
         plans[r] = {r, lanes[r].data(), 0};
         rows[r] = 0;
@@ -300,6 +301,29 @@ void DepWave::add(int r, const DepJob& j, int ph, int end) {
     rows[r] += end - j.pos;
     ph == SGLANG_MODEL_DEP_PHASE_PREFILL ? (pre += end - j.pos) : ++dec;
 }
+void DepWave::snapshot_pages() {
+    std::size_t total = 0;
+    for (int r = 0; r < rank_count; ++r)
+        for (std::size_t i = 0; i < plans[r].lane_count; ++i)
+            total += lanes[r][i].page_count;
+    page_ids.clear();
+    if (page_ids.capacity() < total)
+        page_ids.reserve(total);
+    for (int r = 0; r < rank_count; ++r)
+        for (std::size_t i = 0; i < plans[r].lane_count; ++i) {
+            const auto& ln = lanes[r][i];
+            if (ln.page_count != 0)
+                page_ids.insert(page_ids.end(), ln.pages, ln.pages + ln.page_count);
+        }
+    const int32_t* const base = page_ids.data();
+    std::size_t cursor = 0;
+    for (int r = 0; r < rank_count; ++r)
+        for (std::size_t i = 0; i < plans[r].lane_count; ++i) {
+            auto& ln = lanes[r][i];
+            ln.pages = ln.page_count != 0 ? base + cursor : nullptr;
+            cursor += ln.page_count;
+        }
+}
 namespace {
 bool runnable_prefill(const DepJob& j) {
     return j.pos < j.pend && !j.cancelled && j.has_room() && !j.aborted();
@@ -308,7 +332,7 @@ bool has_decoder(const DepRank& rk) noexcept {
     return std::ranges::any_of(rk.lanes, [](const auto& j) { return j && j->pos >= j->pend; });
 }
 void plan_mixed(std::span<DepJob*> jobs, DepWave& w, int r, int cap) {
-    const int bypass_limit = w.rank_count > 4 ? kDep8BypassDebtLimit : kBypassDebtLimit;
+    const int bypass_limit = w.rank_count >= 4 ? kDep8BypassDebtLimit : kBypassDebtLimit;
     std::ranges::sort(jobs, {}, &DepJob::seq);
     while (!jobs.empty() && w.rows[r] < cap) {
         const int available = cap - w.rows[r];
@@ -443,7 +467,7 @@ int PrefillPressure::quantile_rows(int dp_ranks) const noexcept {
     auto sorted = rank_rows;
     const auto n = static_cast<std::size_t>(std::min(dp_ranks, kDepRanks));
     std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(n), std::greater<>{});
-    return sorted[n / 2U];
+    return sorted[dp_ranks == 4 ? (n - 1U) / 2U : n / 2U];
 }
 int dep_prefill_cap(PrefillCapArgs args) noexcept {
     int cap = kBasePrefillRows;
@@ -499,7 +523,7 @@ void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt) {
         }
     }
 }
-void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode) {
+void dep_plan_prefill(const DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode) {
     plan_prefill_impl(rk, r, w, pre_cap, {any_decode, false});
 }
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept {

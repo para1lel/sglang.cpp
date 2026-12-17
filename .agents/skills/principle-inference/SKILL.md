@@ -151,3 +151,39 @@ Compare matching workloads, numerical policies, hardware, and cache conditions.
 Report cold and reused-prefix paths separately when they differ.
 Acceptance rate and cache hit rate explain activity; neither alone establishes a speedup.
 Keep per-request or per-case failures visible when the claim applies to every case.
+
+## Choose schedules from wave dependencies
+
+A wave is one coordinated serving step.
+[µSmith](https://arxiv.org/abs/2612.02898v1) (§§3–4, 7 and Appendix H) compares schedules by measurement.
+This search does not prove global optimality.
+
+Sketch a directed acyclic graph per rank for each affected prefill, decode or mixed wave.
+Separate drafting and verification.
+Record actual sizes, capture buckets, valid rows and committed rows.
+Mark actual replay and eager execution boundaries.
+Include host work, kernels, cross-rank communication, state commit and deferred publication.
+Ranks without local rows can still process remote expert requests.
+Derive dependencies from stream order, peer readiness, reads, writes and aliases.
+
+A completion edge delays consumer start until the producer finishes.
+CUDA programmatic dependent launch (PDL) permits independent work to start early.
+Synchronize before consuming producer data.
+MegaMoE down projection can overwrite input and gate/up storage.
+A launch trigger alone cannot authorize reuse.
+Before reusing scratch, prove every previous user of overlapping storage has finished.
+
+Trace backward separately from next-wave readiness and user-visible output.
+Follow the latest prerequisite at each join across ranks using aligned clocks.
+Separate producer work from subsequent transport and synchronization delays.
+With fixed dependencies and other costs, set one segment's duration to zero and recompute the longest path.
+The difference bounds possible savings.
+
+Consider fusion for costly handoffs or overlap for independent work.
+If contention slows routed experts in DeepSeek DEP8, compare early and delayed shared expert work.
+Keep expert placement fixed.
+Recheck correctness and lifetimes after changes.
+Repeat matched baseline and candidate waves and serving runs without profiling.
+Compare estimates with measurements, especially when contention or topology changes.
+Prioritize useful output tokens/s/chip with competitive P90 end-to-end tokens/s/user.
+Preserve time to first token, numerical correctness and model accuracy.

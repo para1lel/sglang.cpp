@@ -20,7 +20,7 @@ Match physical GPU UUIDs, rank order, CPU sets, GPU-resident prefix reuse, 262,1
 | 1 | B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`) | 1 | `72-81` | `82-83` | 8 |
 | 2 | B200 1 (`GPU-9a94015a-...`), B200 2 (`GPU-7e25f95a-...`) | 0 | `12-21,24-33` | `22-23,34-35` | 16 |
 
-Start fresh unprofiled servers from the repository root (`SERVED_MODEL` is `Qwen3.8-27B-FP8` for native, `benchmark` for vLLM; stage trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl` via `http://127.0.0.1:7890` before running offline):
+Start fresh unprofiled servers from the repository root (`SERVED_MODEL` is `Qwen3.8-27B-FP8` for native, `benchmark` for vLLM; stage trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl` via `http://127.0.0.1:12233` before running offline):
 
 ```bash
 # Launch native or pinned vLLM

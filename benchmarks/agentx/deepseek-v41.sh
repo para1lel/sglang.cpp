@@ -25,7 +25,7 @@ fetch_deepseek_trace() (
     trap 'rm -f -- "$temp_trace"' EXIT
     url="https://huggingface.co/datasets/$deepseek_trace_dataset/resolve/$deepseek_trace_revision"
     curl --fail --location --silent --show-error --retry 3 \
-        --proxy "${HTTPS_PROXY:-http://127.0.0.1:7890}" "$url/traces.jsonl" -o "$temp_trace"
+        --proxy "${HTTPS_PROXY:-http://127.0.0.1:12233}" "$url/traces.jsonl" -o "$temp_trace"
     verify_deepseek_trace "$temp_trace"
     mv -T -- "$temp_trace" "$deepseek_trace"
 )

@@ -21,7 +21,7 @@ struct TokenizerBinding {
     const SglangTokenizerV2* api = nullptr;
     SglangTokenizerHandleV2* handle = nullptr;
 };
-inline constexpr int dep_ranks = 4, hidden_width = 5120, vocabulary = 129280,
+inline constexpr int max_ranks = 8, hidden_width = 5120, vocabulary = 129280,
                      max_positions = 1048576, target_layers = 40, target_mega_sms = 148,
                      engram_lookbacks = 4, engram_heads = 8, engram_columns = 24,
                      engram_row_width = 256, engram_scale_width = 8, ordinary_sample_host = -2,
@@ -31,8 +31,12 @@ inline constexpr float rms_epsilon = 1e-20F;
 namespace detail {
 struct EngramHostTable;
 inline constexpr int32_t draft_layers = 3;
-inline constexpr std::array<int32_t, 12> kFusedBkts{0, 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64};
-inline constexpr std::array<int32_t, 10> kCtxBkts{8, 16, 24, 32, 48, 64, 96, 144, 256, 384};
+inline constexpr std::array<int32_t, 18> kFusedBkts{
+    0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32, 36, 40, 48, 56, 64,
+};
+inline constexpr std::array<int32_t, 12> kCtxBkts{
+    8, 16, 24, 32, 48, 64, 96, 144, 192, 256, 320, 384,
+};
 struct DraftMetaLayout {
     size_t act, dr, an, pos, sp, ho, total;
 };
@@ -44,7 +48,8 @@ std::shared_ptr<CUgraphExec_st> capture_tp_exec(int32_t dev, cudaStream_t s,
 }
 inline constexpr std::array engram_layers{1, 14};
 inline constexpr std::array<uint32_t, engram_layers.size()> engram_rows{384006168, 384016682};
-inline constexpr int engram_background_ctas = 24;
+inline constexpr int engram_background_ctas = 12, engram_l14_prefetch_ctas = 6,
+                     engram_l1_small_ctas = 8, engram_l1_large_ctas = 12;
 void check_cuda(cudaError_t r);
 void check_cuda(cudaError_t r, std::string_view op);
 void copy_h2d(void* d, size_t n, const void* s, cudaStream_t st);
@@ -79,6 +84,8 @@ struct DevicePoolScope {
     DevicePoolScope& operator=(DevicePoolScope&&) = delete;
     const DevicePools* previous_;
 };
+const DevicePools* current_device_pools() noexcept;
+class RankLaunchPool;
 size_t workspace_backing_bytes(size_t bytes) noexcept;
 struct DeviceBuffer {
     DeviceBuffer();
@@ -108,6 +115,7 @@ class WeightStorage;
 struct MegaMoeWeights;
 struct RankWeights {
     const Matrix& at(std::string_view name) const;
+    const Matrix* find(std::string_view name) const noexcept;
     const MegaMoeWeights* packed_ffn(std::string_view layer) const noexcept;
     size_t bytes() const noexcept;
     int device() const noexcept;
@@ -116,10 +124,11 @@ struct RankWeights {
     std::array<std::shared_ptr<const detail::EngramHostTable>, engram_layers.size()> engram_host_;
 };
 struct ParallelConfig {
-    int32_t tp = 1, dp = dep_ranks, ep = dep_ranks;
+    int32_t tp = 1, dp = 4, ep = 4;
 };
+int32_t world_size(ParallelConfig par) noexcept;
 struct TpShardKey {
-    int32_t layer, rank;
+    int32_t layer, rank, tp_size;
 };
 int32_t tp_layer_inter(TpShardKey key) noexcept;
 int32_t tp_layer_inter_offset(TpShardKey key) noexcept;
@@ -134,6 +143,7 @@ struct PinnedStaging {
     PinnedStaging& operator=(const PinnedStaging&) = delete;
     PinnedStaging(PinnedStaging&& other) noexcept;
     PinnedStaging& operator=(PinnedStaging&& other) noexcept;
+    void reserve(PinnedAlloc req);
     uint8_t* acquire(PinnedAlloc req);
     void record(int dev, cudaStream_t s);
     struct Slot {
@@ -150,20 +160,22 @@ struct EngramOffloadInfo {
     bool enabled = false;
     std::string_view backing = "hbm";
     int numa_node = -1;
+    int numa_copies = 0;
+    std::array<int, max_ranks> numa_nodes{};
     size_t host_bytes = 0;
     bool huge_pages = false;
     std::string_view huge_page_evidence = "disabled";
     size_t vmm_alignment_bytes = 0;
 };
 struct Checkpoint {
-    Checkpoint(const std::filesystem::path& dir, const std::array<int, dep_ranks>& devs, bool draft,
+    Checkpoint(const std::filesystem::path& dir, std::span<const int> devs, bool draft,
                SglangCapabilityV1 exec, double util, ParallelConfig parallel,
                bool engram_host_offload = true);
     EngramOffloadInfo engram_offload() const noexcept;
     const RankWeights& rank(size_t r) const;
     const std::string& identity() const noexcept;
     ParallelConfig parallel() const noexcept;
-    std::array<RankWeights, dep_ranks> ranks_;
+    std::array<RankWeights, max_ranks> ranks_;
     std::string identity_;
     ParallelConfig parallel_{};
 };
@@ -198,16 +210,25 @@ void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* c
                float* scratch = nullptr);
 void finish_mhc(const void* out, void* res, const float* cur, int rows, cudaStream_t s);
 struct MhcPrenormBatch {
-    const void* residual;
-    const float* previous;
-    float* current;
-    void* input;
-    int rows;
-    cudaStream_t stream;
+    const void* residual = nullptr;
+    const float* previous = nullptr;
+    float* current = nullptr;
+    void* input = nullptr;
+    int rows = 0;
+    cudaStream_t stream = nullptr;
     float* scratch = nullptr;
 };
+struct MhcFp8Out {
+    uint8_t* values = nullptr;
+    uint8_t* row_scales = nullptr;
+    uint8_t* swizzled_scales = nullptr;
+    const int32_t* req_rows = nullptr;
+};
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b);
+bool mhc_shifted_fp8(const MhcWeights& w, const MhcPrenormBatch& b, MhcFp8Out fp8);
 bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post);
+bool mhc_shifted_post_fp8(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
+                          MhcFp8Out fp8);
 bool mhc_ar_shifted_supported(int rows) noexcept;
 bool mhc_ar_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
                          const SglangGpuMnnvlHandlesV2& ar, int rank);
@@ -231,6 +252,7 @@ struct FfnRank {
     void* output{};
     const uint16_t* image_mask = nullptr;
     int output_capacity = 0;
+    bool prequantized = false;
 };
 struct FfnRoutes {
     int32_t* ids;
@@ -239,7 +261,7 @@ struct FfnRoutes {
 void launch_ffn_gate(const FfnRank& r, FfnRoutes routes);
 void reserve_ffn_gate(const FfnRank& r);
 FfnWeights load_ffn(const RankWeights& w, std::string_view pfx, int r);
-void enable_mega_moe_peers(const std::array<int, dep_ranks>& devices);
+void enable_mega_moe_peers(std::span<const int> devices);
 enum class ExpertProjection { gate, up, down };
 enum class MegaMoePass { target, draft };
 struct MegaMoeWeights {
@@ -257,8 +279,7 @@ struct MegaMoeWeights {
     std::bitset<size_t{3} * (384 + 1)> uploaded_;
 };
 struct MegaMoeWorkspace {
-    MegaMoeWorkspace(const std::array<int, dep_ranks>& devices,
-                     const std::array<cudaStream_t, dep_ranks>& st, bool draft,
+    MegaMoeWorkspace(std::span<const int> devices, std::span<const cudaStream_t> st, bool draft,
                      ParallelConfig parallel);
     ~MegaMoeWorkspace();
     MegaMoeWorkspace(const MegaMoeWorkspace&) = delete;
@@ -266,16 +287,18 @@ struct MegaMoeWorkspace {
     MegaMoeWorkspace(MegaMoeWorkspace&&) = delete;
     MegaMoeWorkspace& operator=(MegaMoeWorkspace&&) = delete;
     size_t bytes() const noexcept;
-    void bind(int l, const std::array<const MegaMoeWeights*, dep_ranks>& w,
-              const std::array<int, dep_ranks>& devices,
+    void bind(int l, std::span<const MegaMoeWeights* const> w, std::span<const int> devices,
               MegaMoePass pass = MegaMoePass::target) const;
-    void forward(int l, const std::array<FfnRank, dep_ranks>& r,
-                 MegaMoePass pass = MegaMoePass::target) const;
+    void forward(int l, std::span<const FfnRank> r, MegaMoePass pass = MegaMoePass::target) const;
     void prepare_capture(int l, int rank, const FfnRank& r,
                          MegaMoePass pass = MegaMoePass::target) const;
     void enqueue_rank_capture(int l, int rank, const FfnRank& r,
-                              MegaMoePass pass = MegaMoePass::target) const;
+                              MegaMoePass pass = MegaMoePass::target,
+                              bool prequantized = false) const;
+    int round_cap() const noexcept;
+    MhcFp8Out fp8_stage(int rank, bool dynamic_rows = true) const noexcept;
     void set_req_rows(int rank, cudaStream_t stream, int rows) const;
+    void set_launch_pool(const RankLaunchPool* pool) const noexcept;
     static void reserve_routes(const FfnRank& r);
     class State;
     std::unique_ptr<State> state_;
@@ -380,7 +403,7 @@ struct DeviceVerification {
 struct DraftHandoff {
     const int32_t* anchors4{};
     const int32_t* draft_tokens{};
-    std::array<void*, dep_ranks> dst_tok_hist{};
+    std::array<void*, max_ranks> dst_tok_hist{};
     size_t hist_off = 0;
     int32_t lanes = 0, padded_rows = 0, num_dsts = 0;
 };
@@ -437,30 +460,28 @@ struct DraftModel {
     void reset(int32_t lane);
     bool ready(DraftPosition target) const;
     void record_context(std::span<const DraftContext> list);
-    static void record_context_tp(const std::array<DraftModel*, dep_ranks>& r,
-                                  const std::array<std::span<const DraftContext>, dep_ranks>& lists,
+    static void record_context_tp(std::span<DraftModel* const> r,
+                                  std::span<const std::span<const DraftContext>> lists,
                                   bool cuda_graphs);
     static cudaGraphExec_t
-    prepare_tp_record_context(const std::array<DraftModel*, dep_ranks>& r,
-                              const std::array<std::span<const DraftContext>, dep_ranks>& lists,
+    prepare_tp_record_context(std::span<DraftModel* const> r,
+                              std::span<const std::span<const DraftContext>> lists,
                               bool cuda_graphs);
-    static void launch_tp_record_context(const std::array<DraftModel*, dep_ranks>& r,
-                                         cudaGraphExec_t exec);
+    static void launch_tp_record_context(std::span<DraftModel* const> r, cudaGraphExec_t exec);
     void set_mnnvl(const SglangGpuMnnvlHandlesV2* ar) noexcept;
+    void set_launch_pool(const RankLaunchPool* pool) const noexcept;
     const int32_t* proposal_tokens_device() const noexcept;
     void reserve_workspace();
     void prepare_graphs();
-    static void bind_ffn(MegaMoeWorkspace& ws, const std::array<DraftModel*, dep_ranks>& r);
-    static void
-    launch_propose_wave(const std::array<DraftModel*, dep_ranks>& r,
-                        const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
-                        bool graphs = false);
-    static std::array<std::vector<DraftTokens>, dep_ranks>
-    finish_propose_wave(const std::array<DraftModel*, dep_ranks>& r);
-    static std::array<std::vector<DraftTokens>, dep_ranks>
-    propose_wave(const std::array<DraftModel*, dep_ranks>& r,
-                 const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
-                 bool graphs = false);
+    static void bind_ffn(MegaMoeWorkspace& ws, std::span<DraftModel* const> r);
+    static void launch_propose_wave(std::span<DraftModel* const> r,
+                                    std::span<const std::span<const DraftRequest>> reqs,
+                                    bool graphs = false);
+    static std::array<std::vector<DraftTokens>, max_ranks>
+    finish_propose_wave(std::span<DraftModel* const> r);
+    static std::array<std::vector<DraftTokens>, max_ranks>
+    propose_wave(std::span<DraftModel* const> r,
+                 std::span<const std::span<const DraftRequest>> reqs, bool graphs = false);
     DraftCommit verify(size_t row, std::span<const float> target_rows, DraftRandom& random) const;
     void launch_verification(float* target_logits, std::span<const DraftVerification> it,
                              bool cuda_graphs = false);
@@ -476,9 +497,8 @@ struct EngramRankBatch {
     const uint16_t* image_mask = nullptr;
 };
 struct Engram {
-    Engram(TokenizerBinding t, const std::array<const RankWeights*, dep_ranks>& w,
-           const std::array<int, dep_ranks>& d, int max_rows, const SglangGpuCommV2& comm,
-           SglangGpuCommGroupV2* g);
+    Engram(TokenizerBinding t, std::span<const RankWeights* const> w, std::span<const int> d,
+           int max_rows, const SglangGpuCommV2& comm, SglangGpuCommGroupV2* g);
     void prefetch_rank(int layer, const int32_t* hist, int rows, cudaStream_t main_stream,
                        int rank) const;
     void apply_prefetched_rank(int layer, const EngramRankBatch& b, int rank) const;
@@ -497,20 +517,21 @@ struct EngramHashColumn {
 struct EngramHashLayout {
     uint64_t multipliers[engram_lookbacks];
     EngramHashColumn columns[engram_columns];
-    uint32_t shard_end[dep_ranks];
+    uint32_t shard_end[max_ranks];
+    int32_t num_shards;
 };
 struct alignas(8) EngramPackedRow {
     uint64_t values[engram_row_width / sizeof(uint64_t)], scales;
 };
 struct EngramOffsets {
-    int start[dep_ranks];
+    int start[max_ranks];
 };
 struct EngramRoutes {
     uint32_t *requests, *rows, *counts;
 };
 struct EngramPeerTables {
-    const uint64_t* values[dep_ranks];
-    const uint64_t* scales[dep_ranks];
+    const uint64_t* values[max_ranks];
+    const uint64_t* scales[max_ranks];
 };
 cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* m, EngramHashLayout l, int n,
                                  int r, EngramRoutes rt, cudaStream_t s);

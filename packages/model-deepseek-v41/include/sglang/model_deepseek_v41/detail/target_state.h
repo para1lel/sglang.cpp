@@ -1,4 +1,5 @@
 #pragma once
+#include "sglang/model_deepseek_v41/detail/rank_pool.h"
 #include "sglang/model_deepseek_v41/detail/target_cleanup.h"
 #include "sglang/model_deepseek_v41/runtime.h"
 #include <array>
@@ -66,6 +67,7 @@ struct TargetRankState {
     void input_mhc(const MhcWeights& w, bool is_attn, bool shifted, int32_t n);
     void forward_attn(int32_t l, int32_t n, bool pad, bool ret = false, bool fused_prev = false);
     void prepare_ffn(int32_t l, int32_t n);
+    bool prepare_ffn_fp8(int32_t l, int32_t n, MhcFp8Out fp8);
     uint8_t* prepare_host_scores(std::span<const int32_t> sel,
                                  std::span<const TargetScoreRange> ranges, size_t ord_n);
     void project_head(const uint8_t* st, size_t sel_n, void* out_bf16);
@@ -77,7 +79,8 @@ struct TargetRankState {
     int rank = 0, dev = 0, tp_size = 1, rows = 0;
     const MegaMoeWorkspace* mega_ffn = nullptr;
     const Engram* engram = nullptr;
-    bool has_img = false, gwork = false, scores_pending = false, ret_verify = false;
+    bool has_img = false, gwork = false, scores_pending = false, ret_verify = false,
+         l0_preq = false;
     Matrix embed, norm, head;
     DeviceStream stream;
     const RankWeights* rw = nullptr;
@@ -93,6 +96,7 @@ struct TargetRankState {
     std::shared_ptr<void> host_scores, fb_scores, host_samples;
     size_t host_cap = 0, score_count = 0, sample_count = 0;
     std::vector<DecodeBucket> graphs;
+    std::vector<TpCommitGraph> rank_commit_graphs;
     std::unique_ptr<DecodeGraph> empty_graph;
     int32_t gcap = 0;
     std::optional<size_t> gstorage;
@@ -105,12 +109,17 @@ struct TargetLayerSlot {
     bool ret_dec;
 };
 struct TargetForwardPrep {
-    std::array<const DecodeBucket*, dep_ranks> bkts{};
+    std::array<const DecodeBucket*, max_ranks> bkts{};
     const TpDecodeBucket* tp_bkt = nullptr;
-    std::array<bool, dep_ranks> ret_dec{};
-    std::array<int32_t, dep_ranks> brows{};
+    std::array<bool, max_ranks> ret_dec{};
+    std::array<int32_t, max_ranks> brows{};
     bool all_fused = false;
     bool valid = false;
+};
+struct RankHandoff {
+    std::span<const std::array<int32_t, 4>> anchors;
+    std::span<const int32_t> extra_tokens;
+    std::span<const std::array<int32_t, 4>> extra_history;
 };
 struct TargetState {
     TargetState* next_retired = nullptr;
@@ -118,7 +127,8 @@ struct TargetState {
     void* gpu_ctx{};
     SglangGpuCommGroupV2* group{};
     ParallelConfig parallel{};
-    std::array<std::unique_ptr<TargetRankState>, dep_ranks> ranks;
+    int32_t world_size = 0;
+    std::array<std::unique_ptr<TargetRankState>, max_ranks> ranks;
     std::unique_ptr<Engram> engram;
     std::unique_ptr<MegaMoeWorkspace> mega_ffn;
     std::vector<TpDecodeBucket> tp_graphs;
@@ -126,6 +136,7 @@ struct TargetState {
     SglangGpuMnnvlHandlesV2 mnnvl{};
     TargetForwardPrep prep{};
     std::shared_ptr<KvTransferPool> kv_xfer;
+    std::unique_ptr<RankLaunchPool> pool;
     void synchronize() const;
     void query_mnnvl_handles();
     bool can_fuse_ar_mhc(int32_t n) const noexcept;
@@ -147,13 +158,14 @@ struct TargetState {
                             std::span<const OrdinarySample> ord, bool verify);
     void prepare_tp_attention(const TargetAttentionSpec& b, bool pure_graph);
     bool can_device_handoff() const noexcept;
-    void
-    forward_from_draft(const std::array<DraftModel*, dep_ranks>& drafts,
-                       const std::array<std::span<const std::array<int32_t, 4>>, dep_ranks>& a);
+    void forward_from_draft(std::span<DraftModel* const> drafts,
+                            std::span<const RankHandoff> handoffs);
     bool try_tp_attn_commit_graph(std::span<const int32_t> ends,
                                   cudaGraphExec_t extra_exec = nullptr);
+    static bool try_rank_attn_commit_graph(TargetRankState& r, std::span<const int32_t> ends);
 };
 constexpr std::array target_graph_widths{
-    1, 2, 4, 6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 168, 192, 216, 240, 288, 336, 384,
+    1,  2,  4,  6,   12,  18,  24,  30,  36,  42,  48,  54,  60,  66,  72,
+    78, 84, 96, 120, 144, 168, 192, 216, 240, 264, 288, 312, 336, 384,
 };
 }

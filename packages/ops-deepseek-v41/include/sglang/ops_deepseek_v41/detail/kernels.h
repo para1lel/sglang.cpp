@@ -17,6 +17,12 @@ cudaError_t mhc_pack_proj(const float* proj, void* packed, cudaStream_t s);
 int32_t mhc_shifted_supported(int32_t rows) noexcept;
 cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
                                cudaStream_t s);
+cudaError_t mhc_launch_shifted_fp8(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                   const SglangOpsDeepSeekMhcFp8OutV1* fp8, int32_t with_post,
+                                   cudaStream_t s);
+cudaError_t mhc_launch_shifted_large(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                     const SglangOpsDeepSeekMhcFp8OutV1* fp8, int32_t with_post,
+                                     cudaStream_t s);
 int32_t mhc_ar_shifted_supported(int32_t rows) noexcept;
 cudaError_t mhc_launch_ar_shifted(const SglangOpsDeepSeekMhcShiftedV1* req,
                                   const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s);
@@ -85,6 +91,17 @@ cudaError_t launch_scatter_routed(const SglangOpsDeepSeekPeerTableV1* peers,
 cudaError_t launch_combine_reduce(const SglangOpsDeepSeekRankArenaV1* arena, void* out,
                                   int32_t rows, SglangOpsDeepSeekCombineConfigV1 cfg,
                                   cudaStream_t s);
+cudaError_t launch_barrier_plan_gather_dedup(const SglangOpsDeepSeekPeerTableV1* peers,
+                                             const SglangOpsDeepSeekRankArenaV1* arena,
+                                             SglangOpsDeepSeekBarrierSpecV1 bar,
+                                             SglangOpsDeepSeekDispatchConfigV1 cfg,
+                                             int32_t small_batch, cudaStream_t s);
+cudaError_t launch_scatter_routed_dedup(const SglangOpsDeepSeekPeerTableV1* peers,
+                                        const SglangOpsDeepSeekRankArenaV1* arena,
+                                        SglangOpsDeepSeekScatterConfigV1 cfg, cudaStream_t s);
+cudaError_t launch_combine_reduce_dedup(const SglangOpsDeepSeekRankArenaV1* arena, void* out,
+                                        int32_t rows, SglangOpsDeepSeekCombineConfigV1 cfg,
+                                        cudaStream_t s);
 int32_t gate_split_count(int32_t rows, int32_t is_target) noexcept;
 cudaError_t gate_launch(const SglangOpsDeepSeekGateLaunchV1* req, cudaStream_t s);
 cudaError_t add_graph_switch_branch(cudaGraph_t graph, const int32_t* active, int32_t target,

@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from accuracy_chat import ChatRun, ChatVocabulary, chat_vocabulary, parse_chat_steps
+from accuracy_metrics import validate_history, validate_step
+from accuracy_policy import AccuracyEnv, load_reference, validate_peer
 from accuracy_suite import (
     DEFAULT_DECODE_TOKENS,
     DEFAULT_PREFILL_SCORE_TOKENS,
@@ -27,7 +30,6 @@ from accuracy_suite import (
     build_prompt_specs,
     check_fastpath_tokens,
     compare_sequences,
-    decode_completion_cutoff,
     first_divergence_index,
     resolve_threshold_profile,
 )
@@ -36,7 +38,8 @@ from live_http import ApiClient
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from accuracy_suite import SequenceRun, ThresholdProfile, Thresholds
+    from accuracy_chat import ChatStepRaw, ChatWave
+    from accuracy_suite import SequenceComparison, SequenceRun, Thresholds
 
 ENV_BASE_URL = "SGLANG_TEST_BASE_URL"
 ENV_MODEL = "SGLANG_TEST_MODEL"
@@ -57,9 +60,8 @@ CONCURRENT_DECODE_TOKENS = 12
 SATURATION_CONCURRENCY = 64
 SATURATION_DECODE_TOKENS = 12
 SATURATION_BARRIER_TIMEOUT = 60.0
-MIN_TOP_CANDIDATES = 2
 SCORE_LABEL_COUNT = 4
-LONG_65K_CORE_MIN = 8
+ENV_REQUIRE_FULL = "SGLANG_ACCURACY_REQUIRE_FULL"
 SCORE_LOGPROB_TOL = 0.03
 SCORE_PROB_TOL = 2e-3
 SATURATION_CHAT_PROMPTS: tuple[tuple[str, str], ...] = (
@@ -81,49 +83,50 @@ def _native_adapter(url: str, model: str = "") -> EngineAdapter:
     return EngineAdapter(ApiClient(url, timeout), model=model, dp_rank=int(rank) if rank else None)
 
 
-@dataclass(frozen=True)
-class AccuracyEnv:
-    adapter: EngineAdapter
-    server_info: dict[str, Any]
-    reference: dict[str, Any] | None
-    profile: ThresholdProfile
-    report: dict[str, Any]
-
-
 @pytest.fixture(scope="session")
 def accuracy_env() -> Iterator[AccuracyEnv]:
     url = os.environ.get(ENV_BASE_URL, "").strip().rstrip("/")
+    require_full = _flag_enabled(ENV_REQUIRE_FULL, default=False)
     if not url:
+        if require_full:
+            pytest.fail(f"Missing {ENV_BASE_URL}")
         pytest.skip(f"{ENV_BASE_URL} is not set")
     adapter = _native_adapter(url, os.environ.get(ENV_MODEL, "").strip())
     info = adapter.info
     ref_raw = os.environ.get(ENV_REF, "").strip()
-    ref_data: dict[str, Any] | None = None
-    if ref_raw:
-        ref_path = Path(ref_raw)
-        if not ref_path.is_file():
-            raise FileNotFoundError(f"{ENV_REF} does not exist: {ref_path}")
-        parsed = json.loads(ref_path.read_text(encoding="utf-8"))
-        assert isinstance(parsed, dict)
-        ref_data = parsed
+    ref_data, digest, vocabulary = load_reference(ref_raw, adapter, require_full=require_full)
     profile = resolve_threshold_profile(adapter.model, info, os.environ.get(ENV_PROFILE, ""))
+    if require_full:
+        assert os.environ.get(ENV_REPORT, "").strip(), f"Missing {ENV_REPORT}"
+        assert info.get("resident_prefix_cache"), "Full coverage requires resident prefix cache"
     report: dict[str, Any] = {
+        "require_full": require_full,
         "base_url": adapter.client.base_url,
         "generate_url": adapter.generate_client.base_url,
+        "routing": {
+            "paired_rank": adapter.dp_rank if adapter.dp_rank is not None else "case_index_mod_dp",
+            "chat_saturation": "gateway_unpinned",
+        },
         "model": adapter.model,
         "profile": profile.name,
         "server_info": info,
         "reference_file": ref_raw or None,
+        "reference_sha256": digest,
         "peer_url": os.environ.get(ENV_PEER_URL, "").strip() or None,
         "peer_label": os.environ.get(ENV_PEER_LABEL, "").strip() or None,
         "results": {},
     }
+    if os.environ.get(ENV_REPORT, "").strip():
+        adapter.observations = []
+        report["observations"] = adapter.observations
     yield AccuracyEnv(
         adapter=adapter,
         server_info=info,
         reference=ref_data,
         profile=profile,
         report=report,
+        require_full=require_full,
+        vocabulary=vocabulary,
     )
     out = os.environ.get(ENV_REPORT, "").strip()
     if out:
@@ -174,8 +177,74 @@ def _prefix_pairs_map(
     return pairs
 
 
-def _steps_from_ref(raw_steps: list[dict[str, Any]]) -> tuple[StepDist, ...]:
-    return tuple(StepDist.from_dict(item) for item in raw_steps)
+def _steps_from_ref(
+    raw_steps: list[dict[str, Any]], ids: list[int] | tuple[int, ...]
+) -> tuple[StepDist, ...]:
+    steps = tuple(StepDist.from_dict(item) for item in raw_steps)
+    if not ids or tuple(step.token_id for step in steps) != tuple(ids):
+        raise ValueError("Reference score rows differ from the recorded token history")
+    return steps
+
+
+def _cold_pair(
+    adapter: EngineAdapter,
+    ids: list[int],
+    count: int,
+    lp_options: RequestOptions,
+    fast_salt: str,
+) -> tuple[SequenceRun, SequenceRun]:
+    lp = adapter.decode_greedy(ids, count, lp_options)
+    fast = adapter.decode_greedy(
+        ids, count, RequestOptions(with_logprobs=False, cache_salt=fast_salt)
+    )
+    assert lp.cached_tokens == fast.cached_tokens == 0, f"{fast_salt}: not cold"
+    return lp, fast
+
+
+def _compare_decode_pairs(
+    primary: tuple[SequenceRun, SequenceRun],
+    other: tuple[SequenceRun, SequenceRun],
+    thresholds: Thresholds,
+    label: str,
+) -> tuple[int | None, SequenceComparison, int | None, list[str]]:
+    a_lp, a_fast = primary
+    b_lp, b_fast = other
+    validate_history(a_lp.decode_steps, a_lp.output_ids)
+    validate_history(b_lp.decode_steps, b_lp.output_ids)
+    div = first_divergence_index(a_lp.output_ids, b_lp.output_ids)
+    end = len(a_lp.decode_steps) if div is None else div + 1
+    comp = compare_sequences(
+        a_lp.decode_steps[:end],
+        b_lp.decode_steps[:end],
+        tie_margin=thresholds.tie_margin,
+        decode=True,
+    )
+    errors = comp.check(thresholds, label)
+    for leg, (lp, fast) in (("primary", primary), ("other", other)):
+        if lp.cached_tokens != fast.cached_tokens:
+            errors.append(f"{label}.{leg}: unscorable, LP and fast cache lengths differ")
+            continue
+        _, err = check_fastpath_tokens(
+            lp.decode_steps,
+            lp.output_ids,
+            fast.output_ids,
+            tie_margin=thresholds.tie_margin,
+            label=f"{label}.{leg}",
+        )
+        if err:
+            errors.append(err)
+    if a_lp.cached_tokens != a_fast.cached_tokens:
+        return div, comp, first_divergence_index(a_fast.output_ids, b_fast.output_ids), errors
+    fast_div, err = check_fastpath_tokens(
+        a_lp.decode_steps,
+        a_fast.output_ids,
+        b_fast.output_ids,
+        tie_margin=thresholds.tie_margin,
+        label=f"{label}.fastpath",
+    )
+    if err:
+        errors.append(err)
+    return div, comp, fast_div, errors
 
 
 def test_teacher_forced_prefill_parity_vs_reference(accuracy_env: AccuracyEnv) -> None:
@@ -189,23 +258,28 @@ def test_teacher_forced_prefill_parity_vs_reference(accuracy_env: AccuracyEnv) -
     for name, case in accuracy_env.reference["cases"].items():
         prompt_ids = [int(tid) for tid in case["prompt_ids"]]
         cont_ids = [int(tid) for tid in case["continuation_ids"]]
-        ref_steps = _steps_from_ref(case["prefill_steps"])
+        ref_steps = _steps_from_ref(case["prefill_steps"], cont_ids)
         run = accuracy_env.adapter.score_prefill(
             prompt_ids + cont_ids,
             len(prompt_ids),
             RequestOptions(top_k=top_k, cache_salt=f"{salt}-{name}"),
         )
+        assert run.cached_tokens == 0, f"prefill[{name}]: not cold"
         comp = compare_sequences(
             ref_steps,
             run.prefill_steps,
             tie_margin=thresholds.tie_margin,
         )
+        label = f"prefill[{name}]"
+        errors = accuracy_env.check_reference(comp, thresholds, label)
         summary[name] = {
             "prompt_tokens": len(prompt_ids),
             "cached_tokens": run.cached_tokens,
+            "raw_failures": comp.check(thresholds, label),
+            "standard_failures": errors,
             **asdict(comp),
         }
-        failures.extend(comp.check(thresholds, f"prefill[{name}]"))
+        failures.extend(errors)
     accuracy_env.report["results"]["teacher_forced_prefill_vs_ref"] = summary
     assert not failures, "\n".join(failures)
 
@@ -216,41 +290,22 @@ def test_decode_distribution_and_fastpath_parity_vs_reference(accuracy_env: Accu
     salt = f"tf-decode-{time.time_ns()}"
     top_k = int(accuracy_env.reference.get("top_k", DEFAULT_TOP_K))
     decode_tokens = int(accuracy_env.reference.get("decode_tokens", DEFAULT_DECODE_TOKENS))
-    cross_th = accuracy_env.profile.cross_engine
     fast_th = accuracy_env.profile.prefix_cache
     summary: dict[str, Any] = {}
     failures: list[str] = []
     total_drafted = 0
-    for name, case in accuracy_env.reference["cases"].items():
+    for index, (name, case) in enumerate(accuracy_env.reference["cases"].items()):
+        adapter = accuracy_env.adapter.paired(index)
         prompt_ids = [int(tid) for tid in case["prompt_ids"]]
         ref_ids = tuple(int(tid) for tid in case["decode_output_ids"])
-        ref_steps = _steps_from_ref(case["decode_steps"])
-        lp_run = accuracy_env.adapter.decode_greedy(
-            prompt_ids,
-            decode_tokens,
-            RequestOptions(
-                with_logprobs=True,
-                top_k=top_k,
-                cache_salt=f"{salt}-lp-{name}",
-            ),
-        )
-        fast_run = accuracy_env.adapter.decode_greedy(
-            prompt_ids,
-            decode_tokens,
-            RequestOptions(
-                with_logprobs=False,
-                cache_salt=f"{salt}-fast-{name}",
-            ),
+        assert len(ref_ids) == decode_tokens, f"decode[{name}]: incomplete reference"
+        ref_steps = _steps_from_ref(case["decode_steps"], ref_ids)
+        lp_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-lp-{name}")
+        lp_run, fast_run = _cold_pair(
+            adapter, prompt_ids, decode_tokens, lp_opts, f"{salt}-fast-{name}"
         )
         total_drafted += fast_run.mtp_drafted_tokens
-        cutoff = decode_completion_cutoff(ref_ids, accuracy_env.reference, accuracy_env.server_info)
-        div = first_divergence_index(ref_ids[:cutoff], lp_run.output_ids[:cutoff])
-        prefix_len = min(len(ref_steps), cutoff if div is None else div + 1)
-        comp = compare_sequences(
-            ref_steps[:prefix_len],
-            lp_run.decode_steps[:prefix_len],
-            tie_margin=cross_th.tie_margin,
-        )
+        metrics, errors = accuracy_env.compare_decode(ref_steps, lp_run, f"decode[{name}]")
         fast_div, fast_err = check_fastpath_tokens(
             lp_run.decode_steps,
             lp_run.output_ids,
@@ -260,20 +315,42 @@ def test_decode_distribution_and_fastpath_parity_vs_reference(accuracy_env: Accu
         )
         summary[name] = {
             "prompt_tokens": len(prompt_ids),
-            "first_ref_divergence": div,
             "first_fastpath_divergence": fast_div,
             "mtp_drafted_tokens": fast_run.mtp_drafted_tokens,
             "mtp_accepted_tokens": fast_run.mtp_accepted_tokens,
+            "rank": adapter.dp_rank,
             "mtp_rounds": fast_run.mtp_rounds,
-            **asdict(comp),
+            **metrics,
         }
-        failures.extend(comp.check(cross_th, f"decode[{name}]"))
+        failures.extend(errors)
         if fast_err:
             failures.append(fast_err)
     accuracy_env.report["results"]["decode_and_fastpath_vs_ref"] = summary
     if int(accuracy_env.server_info.get("mtp_steps", 0)) > 0:
         assert total_drafted > 0, "Expected speculative drafting on fast-path decode"
     assert not failures, "\n".join(failures)
+
+
+def _prefix_runs(
+    adapter: EngineAdapter,
+    recall: list[int],
+    continuation: list[int],
+    salt: str,
+    primer: list[int] | None = None,
+) -> tuple[SequenceRun, SequenceRun, SequenceRun]:
+    def options(suffix: str, *, logprobs: bool = True) -> RequestOptions:
+        leg = salt + suffix
+        if primer is not None:
+            seed = adapter.decode_greedy(
+                primer, 1, RequestOptions(with_logprobs=False, cache_salt=leg)
+            )
+            assert seed.cached_tokens == 0, f"{leg}: primer was not cold"
+        return RequestOptions(with_logprobs=logprobs, cache_salt=leg)
+
+    pre = adapter.score_prefill(recall + continuation, len(recall), options(""))
+    fast = adapter.decode_greedy(recall, len(continuation), options("-fast", logprobs=False))
+    lp = adapter.decode_greedy(recall, len(continuation), options("-dec"))
+    return pre, lp, fast
 
 
 def test_prefix_cache_cold_vs_warm_consistency(accuracy_env: AccuracyEnv) -> None:
@@ -284,78 +361,43 @@ def test_prefix_cache_cold_vs_warm_consistency(accuracy_env: AccuracyEnv) -> Non
     thresholds = accuracy_env.profile.prefix_cache
     summary: dict[str, Any] = {}
     failures: list[str] = []
-    for name, pair in pairs.items():
+    for index, (name, pair) in enumerate(pairs.items()):
+        adapter = accuracy_env.adapter.paired(index)
         primer_ids = [int(tid) for tid in pair["primer_ids"]]
         recall_ids = [int(tid) for tid in pair["recall_ids"]]
         cont_ids = [int(tid) for tid in pair["recall_continuation_ids"]]
-        full_recall = recall_ids + cont_ids
-        cold_salt = f"pfx-cold-{nonce}-{name}"
-        warm_salt = f"pfx-warm-{nonce}-{name}"
-        cold_pre = accuracy_env.adapter.score_prefill(
-            full_recall,
-            len(recall_ids),
-            RequestOptions(cache_salt=cold_salt),
-        )
-        cold_fast = accuracy_env.adapter.decode_greedy(
-            recall_ids,
-            len(cont_ids),
-            RequestOptions(with_logprobs=False, cache_salt=f"{cold_salt}-fast"),
-        )
-        accuracy_env.adapter.decode_greedy(
-            primer_ids,
-            1,
-            RequestOptions(with_logprobs=False, cache_salt=warm_salt),
-        )
-        warm_pre = accuracy_env.adapter.score_prefill(
-            full_recall,
-            len(recall_ids),
-            RequestOptions(cache_salt=warm_salt),
-        )
-        accuracy_env.adapter.decode_greedy(
-            primer_ids,
-            1,
-            RequestOptions(with_logprobs=False, cache_salt=f"{warm_salt}-fast"),
-        )
-        warm_fast = accuracy_env.adapter.decode_greedy(
-            recall_ids,
-            len(cont_ids),
-            RequestOptions(with_logprobs=False, cache_salt=f"{warm_salt}-fast"),
-        )
+        shared = int(pair["shared_len"])
+        limit = min(len(primer_ids), len(recall_ids))
+        split = next((i for i in range(limit) if primer_ids[i] != recall_ids[i]), limit)
+        assert 0 < shared <= split, f"prefix[{name}]: wrong shared IDs"
+        cold = _prefix_runs(adapter, recall_ids, cont_ids, f"pfx-cold-{nonce}-{name}")
+        warm = _prefix_runs(adapter, recall_ids, cont_ids, f"pfx-warm-{nonce}-{name}", primer_ids)
+        cold_pre, cold_lp, cold_fast = cold
+        warm_pre, warm_lp, warm_fast = warm
+        assert all(run.cached_tokens == 0 for run in cold), f"prefix[{name}]: not cold"
+        hits = [run.cached_tokens for run in warm]
+        assert all(0 < hit <= split for hit in hits), f"prefix[{name}]: invalid warm hits {hits}"
         comp = compare_sequences(
-            cold_pre.prefill_steps,
-            warm_pre.prefill_steps,
-            tie_margin=thresholds.tie_margin,
+            cold_pre.prefill_steps, warm_pre.prefill_steps, tie_margin=thresholds.tie_margin
         )
-        cold_dec = accuracy_env.adapter.decode_greedy(
-            recall_ids,
-            len(cont_ids),
-            RequestOptions(with_logprobs=True, cache_salt=f"{cold_salt}-dec"),
-        )
-        fast_div, fast_err = check_fastpath_tokens(
-            cold_dec.decode_steps,
-            cold_fast.output_ids,
-            warm_fast.output_ids,
-            tie_margin=thresholds.tie_margin,
-            label=f"prefix_fastpath[{name}]",
+        div, dec, fast_div, errors = _compare_decode_pairs(
+            (cold_lp, cold_fast), (warm_lp, warm_fast), thresholds, f"prefix_decode[{name}]"
         )
         summary[name] = {
-            "shared_len": int(pair["shared_len"]),
+            "rank": adapter.dp_rank,
+            "shared_len": shared,
+            "common_prefix_tokens": split,
             "cold_cached_tokens": cold_pre.cached_tokens,
             "warm_pre_cached_tokens": warm_pre.cached_tokens,
             "warm_fast_cached_tokens": warm_fast.cached_tokens,
+            "warm_decode_cached_tokens": warm_lp.cached_tokens,
+            "first_lp_divergence": div,
+            "decode": asdict(dec),
             "fastpath_divergence": fast_div,
             **asdict(comp),
         }
-        if cold_pre.cached_tokens != 0:
-            failures.append(f"prefix[{name}]: expected cold cached_tokens=0")
-        if warm_pre.cached_tokens <= 0 or warm_fast.cached_tokens <= 0:
-            failures.append(
-                f"prefix[{name}]: expected warm cached_tokens > 0, got "
-                f"pre={warm_pre.cached_tokens}, fast={warm_fast.cached_tokens}"
-            )
         failures.extend(comp.check(thresholds, f"prefix[{name}]"))
-        if fast_err:
-            failures.append(fast_err)
+        failures.extend(errors)
     accuracy_env.report["results"]["prefix_cache_cold_vs_warm"] = summary
     assert not failures, "\n".join(failures)
 
@@ -365,119 +407,74 @@ def test_concurrent_batch_isolation(accuracy_env: AccuracyEnv) -> None:
     selected = [name for name in CONCURRENT_CASES if name in prompts]
     nonce = time.time_ns()
     thresholds = accuracy_env.profile.concurrent
-    solo: dict[str, tuple[SequenceRun, SequenceRun]] = {}
-    for name in selected:
-        ids = prompts[name][0]
-        lp_run = accuracy_env.adapter.decode_greedy(
-            ids,
-            CONCURRENT_DECODE_TOKENS,
-            RequestOptions(
-                with_logprobs=True,
-                cache_salt=f"solo-lp-{nonce}-{name}",
-            ),
-        )
-        fast_run = accuracy_env.adapter.decode_greedy(
-            ids,
-            CONCURRENT_DECODE_TOKENS,
-            RequestOptions(
-                with_logprobs=False,
-                cache_salt=f"solo-fast-{nonce}-{name}",
-            ),
-        )
-        solo[name] = (lp_run, fast_run)
+    adapters = {name: accuracy_env.adapter.paired(i) for i, name in enumerate(selected)}
 
-    def _run_batch(name: str) -> tuple[str, SequenceRun, SequenceRun]:
-        ids = prompts[name][0]
-        lp_run = accuracy_env.adapter.decode_greedy(
-            ids,
+    def run(name: str, tag: str) -> tuple[SequenceRun, SequenceRun]:
+        return _cold_pair(
+            adapters[name],
+            prompts[name][0],
             CONCURRENT_DECODE_TOKENS,
-            RequestOptions(
-                with_logprobs=True,
-                cache_salt=f"conc-lp-{nonce}-{name}",
-            ),
+            RequestOptions(cache_salt=f"{tag}-lp-{nonce}-{name}"),
+            f"{tag}-fast-{nonce}-{name}",
         )
-        fast_run = accuracy_env.adapter.decode_greedy(
-            ids,
-            CONCURRENT_DECODE_TOKENS,
-            RequestOptions(
-                with_logprobs=False,
-                cache_salt=f"conc-fast-{nonce}-{name}",
-            ),
-        )
-        return name, lp_run, fast_run
 
+    solo = {name: run(name, "solo") for name in selected}
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        batch_runs = list(pool.map(_run_batch, selected))
+        batch = list(pool.map(lambda name: run(name, "conc"), selected))
     summary: dict[str, Any] = {}
     failures: list[str] = []
-    for name, conc_lp, conc_fast in batch_runs:
-        solo_lp, solo_fast = solo[name]
-        div = first_divergence_index(solo_lp.output_ids, conc_lp.output_ids)
-        prefix_len = len(solo_lp.decode_steps) if div is None else div + 1
-        comp = compare_sequences(
-            solo_lp.decode_steps[:prefix_len],
-            conc_lp.decode_steps[:prefix_len],
-            tie_margin=thresholds.tie_margin,
-        )
-        fast_div, fast_err = check_fastpath_tokens(
-            solo_lp.decode_steps,
-            solo_fast.output_ids,
-            conc_fast.output_ids,
-            tie_margin=thresholds.tie_margin,
-            label=f"concurrent_fastpath[{name}]",
+    for name, pair in zip(selected, batch, strict=True):
+        div, comp, fast_div, errors = _compare_decode_pairs(
+            solo[name], pair, thresholds, f"concurrent[{name}]"
         )
         summary[name] = {
+            "rank": adapters[name].dp_rank,
             "first_lp_divergence": div,
             "first_fastpath_divergence": fast_div,
             **asdict(comp),
         }
-        failures.extend(comp.check(thresholds, f"concurrent[{name}]"))
-        if fast_err:
-            failures.append(fast_err)
+        failures.extend(errors)
     accuracy_env.report["results"]["concurrent_batch_isolation"] = summary
     assert not failures, "\n".join(failures)
 
 
+def _score_rows(body: dict[str, Any], prompt_tokens: int) -> tuple[list[float], list[float]]:
+    usage = body["usage"]
+    if body["object"] != "scoring" or (usage["prompt_tokens"], usage["completion_tokens"]) != (
+        prompt_tokens,
+        0,
+    ):
+        raise ValueError("Invalid score response or prompt token count")
+    (logprobs,) = body["token_logprobs"]
+    (scores,) = body["scores"]
+    for row in (logprobs, scores):
+        if len(row) != SCORE_LABEL_COUNT or not all(math.isfinite(v) for v in row):
+            raise ValueError("Missing or non-finite score values")
+    return logprobs, scores
+
+
 def test_score_endpoint_numerical_parity(accuracy_env: AccuracyEnv) -> None:
+    adapter = accuracy_env.adapter.paired(0)
     prompt_text = build_prompt_specs()["short_factual"]
-    prompt_ids = accuracy_env.adapter.tokenize(prompt_text)
-    gen = accuracy_env.adapter.decode_greedy(
-        prompt_ids,
-        1,
-        RequestOptions(
-            with_logprobs=True,
-            cache_salt=f"score-gen-{time.time_ns()}",
-        ),
+    prompt_ids = adapter.tokenize(prompt_text)
+    gen = adapter.decode_greedy(
+        prompt_ids, 1, RequestOptions(cache_salt=f"score-gen-{time.time_ns()}")
     )
+    assert gen.cached_tokens == 0, "Score generation was not cold"
     top_pairs = gen.decode_steps[0].top[:SCORE_LABEL_COUNT]
     label_ids = [tid for tid, _ in top_pairs]
     expected_lps = [lp for _, lp in top_pairs]
-    raw_resp = accuracy_env.adapter.client.ok_json(
-        "POST",
-        "/v1/score",
-        payload={
-            "model": accuracy_env.adapter.model,
-            "query": prompt_text,
-            "items": [""],
-            "label_token_ids": label_ids,
-            "apply_softmax": False,
-            "return_token_logprobs": True,
-        },
-    )
-    sm_resp = accuracy_env.adapter.client.ok_json(
-        "POST",
-        "/v1/score",
-        payload={
-            "model": accuracy_env.adapter.model,
-            "query": prompt_text,
-            "items": [""],
-            "label_token_ids": label_ids,
-            "apply_softmax": True,
-            "return_token_logprobs": True,
-        },
-    )
-    got_lps = [float(val) for val in raw_resp["token_logprobs"][0]]
-    got_probs = [float(val) for val in sm_resp["scores"][0]]
+    payload = {
+        "model": adapter.model,
+        "query": prompt_text,
+        "items": [""],
+        "label_token_ids": label_ids,
+        "return_token_logprobs": True,
+    }
+    raw = adapter.observe("/v1/score", {**payload, "apply_softmax": False})
+    sm = adapter.observe("/v1/score", {**payload, "apply_softmax": True})
+    got_lps, _ = _score_rows(raw, len(prompt_ids))
+    _, got_probs = _score_rows(sm, len(prompt_ids))
     max_lp = max(expected_lps)
     exps = [math.exp(val - max_lp) for val in expected_lps]
     denom = sum(exps)
@@ -496,80 +493,68 @@ def test_score_endpoint_numerical_parity(accuracy_env: AccuracyEnv) -> None:
 
 
 @dataclass(frozen=True)
-class PeerCompareContext:
-    primary: EngineAdapter
-    peer: EngineAdapter
-    salt: str
-    thresholds: Thresholds
-    label: str
+class PeerRuns:
+    prompt_ids: tuple[int, ...]
+    rank: int
+    lp: SequenceRun
+    fast: SequenceRun
+    prefill: SequenceRun
+
+    def continuation(self) -> list[int]:
+        return [s.token_id for s in self.prefill.prefill_steps]
 
 
-def _compare_pair_on_case(
-    ctx: PeerCompareContext,
-    prompt_ids: list[int],
-    cont_ids: list[int],
+def _collect_peer_case(
+    adapter: EngineAdapter, prompt_ids: list[int], cont_ids: list[int], salt: str
+) -> PeerRuns:
+    if adapter.dp_rank is None:
+        raise ValueError("Peer collection requires a pinned rank")
+    count = len(cont_ids) or DEFAULT_PREFILL_SCORE_TOKENS
+    lp, fast = _cold_pair(
+        adapter, prompt_ids, count, RequestOptions(cache_salt=f"{salt}-lp"), f"{salt}-f"
+    )
+    prefill = adapter.score_prefill(
+        prompt_ids + (cont_ids or list(lp.output_ids)),
+        len(prompt_ids),
+        RequestOptions(cache_salt=f"{salt}-pre"),
+    )
+    return PeerRuns(tuple(prompt_ids), adapter.dp_rank, lp, fast, prefill)
+
+
+def _compare_peer_runs(
+    primary: PeerRuns, peer: PeerRuns, thresholds: Thresholds, label: str
 ) -> tuple[dict[str, Any], list[str]]:
-    failures: list[str] = []
-    decode_n = len(cont_ids) if cont_ids else DEFAULT_PREFILL_SCORE_TOKENS
-    a_lp = ctx.primary.decode_greedy(
-        prompt_ids,
-        decode_n,
-        RequestOptions(with_logprobs=True, cache_salt=f"{ctx.salt}-a-lp"),
-    )
-    b_lp = ctx.peer.decode_greedy(
-        prompt_ids,
-        decode_n,
-        RequestOptions(with_logprobs=True, cache_salt=f"{ctx.salt}-b-lp"),
-    )
-    a_fast = ctx.primary.decode_greedy(
-        prompt_ids,
-        decode_n,
-        RequestOptions(with_logprobs=False, cache_salt=f"{ctx.salt}-a-f"),
-    )
-    b_fast = ctx.peer.decode_greedy(
-        prompt_ids,
-        decode_n,
-        RequestOptions(with_logprobs=False, cache_salt=f"{ctx.salt}-b-f"),
-    )
-    div = first_divergence_index(a_lp.output_ids, b_lp.output_ids)
-    prefix_len = len(a_lp.decode_steps) if div is None else div + 1
-    dec_comp = compare_sequences(
-        a_lp.decode_steps[:prefix_len],
-        b_lp.decode_steps[:prefix_len],
-        tie_margin=ctx.thresholds.tie_margin,
-    )
-    failures.extend(dec_comp.check(ctx.thresholds, f"{ctx.label}.decode"))
-    fast_div, fast_err = check_fastpath_tokens(
-        a_lp.decode_steps,
-        a_fast.output_ids,
-        b_fast.output_ids,
-        tie_margin=ctx.thresholds.tie_margin,
-        label=f"{ctx.label}.fastpath",
-    )
-    if fast_err:
-        failures.append(fast_err)
-    cont = cont_ids or list(a_lp.output_ids[:DEFAULT_PREFILL_SCORE_TOKENS])
-    a_pre = ctx.primary.score_prefill(
-        prompt_ids + cont,
-        len(prompt_ids),
-        RequestOptions(cache_salt=f"{ctx.salt}-a-pre"),
-    )
-    b_pre = ctx.peer.score_prefill(
-        prompt_ids + cont,
-        len(prompt_ids),
-        RequestOptions(cache_salt=f"{ctx.salt}-b-pre"),
+    if primary.rank != peer.rank or primary.prompt_ids != peer.prompt_ids:
+        raise ValueError(f"{label}: different peer prompt or rank")
+    cont = primary.continuation()
+    if not cont or cont != peer.continuation():
+        raise ValueError(f"{label}: missing or different peer continuation")
+    for side in (primary, peer):
+        if any(r.cached_tokens for r in (side.lp, side.fast, side.prefill)):
+            raise ValueError(f"{label}: peer request was not cold")
+        size = len(side.prompt_ids)
+        if type(side.rank) is not int or side.rank < 0 or not size:
+            raise ValueError(f"{label}: invalid peer rank or prompt")
+        for run in (side.lp, side.fast):
+            if run.prompt_tokens != size or len(run.output_ids) != len(cont):
+                raise ValueError(f"{label}: inconsistent peer decode counts")
+        if side.prefill.prompt_tokens != size + len(cont):
+            raise ValueError(f"{label}: inconsistent peer prefill count")
+    div, dec_comp, fast_div, failures = _compare_decode_pairs(
+        (primary.lp, primary.fast), (peer.lp, peer.fast), thresholds, f"{label}.decode"
     )
     pre_comp = compare_sequences(
-        a_pre.prefill_steps, b_pre.prefill_steps, tie_margin=ctx.thresholds.tie_margin
+        primary.prefill.prefill_steps, peer.prefill.prefill_steps, tie_margin=thresholds.tie_margin
     )
-    failures.extend(pre_comp.check(ctx.thresholds, f"{ctx.label}.prefill"))
+    failures.extend(pre_comp.check(thresholds, f"{label}.prefill"))
     return (
         {
-            "prompt_tokens": len(prompt_ids),
+            "prompt_tokens": len(primary.prompt_ids),
+            "rank": primary.rank,
             "decode_divergence": div,
             "fastpath_divergence": fast_div,
-            "primary_mtp_drafted": a_fast.mtp_drafted_tokens,
-            "peer_mtp_drafted": b_fast.mtp_drafted_tokens,
+            "primary_mtp_drafted": primary.fast.mtp_drafted_tokens,
+            "peer_mtp_drafted": peer.fast.mtp_drafted_tokens,
             "prefill": asdict(pre_comp),
             "decode": asdict(dec_comp),
         },
@@ -580,9 +565,19 @@ def _compare_pair_on_case(
 def test_peer_mode_parity(accuracy_env: AccuracyEnv) -> None:
     peer_url = os.environ.get(ENV_PEER_URL, "").strip().rstrip("/")
     if not peer_url:
+        if accuracy_env.require_full:
+            pytest.fail(f"Missing {ENV_PEER_URL}")
         pytest.skip(f"{ENV_PEER_URL} is not set")
     label = os.environ.get(ENV_PEER_LABEL, "peer").strip() or "peer"
     peer = _native_adapter(peer_url)
+    if accuracy_env.require_full:
+        assert label.lower() in STRICT_PEER_LABELS, "Full coverage requires a strict peer"
+        assert peer_url != accuracy_env.adapter.client.base_url, "Peer is the primary server"
+        assert peer.model == accuracy_env.adapter.model, "Peer model mismatch"
+        validate_peer(accuracy_env.adapter, peer, label)
+        peer.vocab_size = accuracy_env.adapter.vocab_size
+        accuracy_env.report["peer_server_info"] = peer.info
+    peer.observations = accuracy_env.adapter.observations
     thresholds = (
         accuracy_env.profile.strict_peer
         if label.lower() in STRICT_PEER_LABELS
@@ -592,15 +587,13 @@ def test_peer_mode_parity(accuracy_env: AccuracyEnv) -> None:
     nonce = time.time_ns()
     summary: dict[str, Any] = {}
     failures: list[str] = []
-    for name, (prompt_ids, cont_ids) in prompts.items():
-        ctx = PeerCompareContext(
-            primary=accuracy_env.adapter,
-            peer=peer,
-            salt=f"peer-{label}-{nonce}-{name}",
-            thresholds=thresholds,
-            label=f"peer({label})[{name}]",
-        )
-        case_metrics, case_failures = _compare_pair_on_case(ctx, prompt_ids, cont_ids)
+    size = min(peer.info["dp_size"], accuracy_env.server_info["dp_size"])
+    for index, (name, (prompt_ids, cont_ids)) in enumerate(prompts.items()):
+        salt = f"peer-{label}-{nonce}-{name}"
+        adapter = accuracy_env.adapter.paired(index % size)
+        a = _collect_peer_case(adapter, prompt_ids, cont_ids, f"{salt}-a")
+        b = _collect_peer_case(peer.paired(index % size), prompt_ids, a.continuation(), f"{salt}-b")
+        case_metrics, case_failures = _compare_peer_runs(a, b, thresholds, f"peer({label})[{name}]")
         summary[name] = case_metrics
         failures.extend(case_failures)
     accuracy_env.report["results"][f"peer_parity_{label}"] = summary
@@ -643,6 +636,7 @@ def _compare_long_65k_case(
     ref_ids = tuple(int(tid) for tid in case["decode_output_ids"]) if case else ()
     decode_tokens = len(ref_ids) or int(ref.get("decode_tokens", DEFAULT_DECODE_TOKENS))
     cross_th, fast_th = accuracy_env.profile.cross_engine, accuracy_env.profile.prefix_cache
+    long_th = accuracy_env.long_thresholds()
     failures: list[str] = []
     if len(prompt_ids) < LONG_65K_MIN_TOKENS:
         failures.append(f"long[{name}]: prompt_tokens={len(prompt_ids)} < {LONG_65K_MIN_TOKENS}")
@@ -653,45 +647,29 @@ def _compare_long_65k_case(
         pre_run = accuracy_env.adapter.score_prefill(
             prompt_ids + cont_ids, len(prompt_ids), pre_opts
         )
+        assert pre_run.cached_tokens == 0, f"long_prefill[{name}]: not cold"
         pre_comp = compare_sequences(
-            _steps_from_ref(case["prefill_steps"]),
+            _steps_from_ref(case["prefill_steps"], cont_ids),
             pre_run.prefill_steps,
             tie_margin=cross_th.tie_margin,
         )
         pre_summary = {"cached_tokens": pre_run.cached_tokens, **asdict(pre_comp)}
-        long_th = (
-            replace(cross_th, head_max_abs_diff=6.0, mean_abs_diff=1.20)
-            if accuracy_env.profile.name == "deepseek"
-            else cross_th
-        )
-        failures.extend(pre_comp.check(long_th, f"long_prefill[{name}]"))
+        label = f"long_prefill[{name}]"
+        pre_summary["standard_failures"] = pre_comp.check(cross_th, label)
+        pre_summary["raw_failures"] = pre_comp.check(long_th, label)
+        active = "standard_failures" if accuracy_env.require_full else "raw_failures"
+        failures.extend(pre_summary[active])
     lp_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-lp-{name}")
-    fast_opts = RequestOptions(with_logprobs=False, cache_salt=f"{salt}-fast-{name}")
-    lp_run = accuracy_env.adapter.decode_greedy(prompt_ids, decode_tokens, lp_opts)
-    fast_run = accuracy_env.adapter.decode_greedy(prompt_ids, decode_tokens, fast_opts)
-    div: int | None = None
-    dec_summary: dict[str, Any] | None = None
+    lp_run, fast_run = _cold_pair(
+        accuracy_env.adapter, prompt_ids, decode_tokens, lp_opts, f"{salt}-fast-{name}"
+    )
+    dec_summary: dict[str, Any] = {}
     if case:
-        ref_dec = _steps_from_ref(case["decode_steps"])
-        cutoff = decode_completion_cutoff(ref_ids, ref, accuracy_env.server_info)
-        div = first_divergence_index(ref_ids[:cutoff], lp_run.output_ids[:cutoff])
-        plen = min(len(ref_dec), cutoff if div is None else div + 1)
-        dec_comp = compare_sequences(
-            ref_dec[:plen], lp_run.decode_steps[:plen], tie_margin=cross_th.tie_margin
+        ref_dec = _steps_from_ref(case["decode_steps"], ref_ids)
+        dec_summary, errors = accuracy_env.compare_decode(
+            ref_dec, lp_run, f"long_decode[{name}]", long_context=True
         )
-        dec_summary = asdict(dec_comp)
-        core = ref_ids[6 : cutoff - 1]
-        c_len = len(core)
-        out = lp_run.output_ids
-        has_core = c_len >= LONG_65K_CORE_MIN and any(
-            out[i : i + c_len] == core for i in range(len(out) - c_len + 1)
-        )
-        if accuracy_env.profile.name == "deepseek":
-            if not (div == 0 and has_core):
-                dec_th = replace(cross_th, head_max_abs_diff=6.0, mean_abs_diff=1.20)
-                failures.extend(dec_comp.check(dec_th, f"long_decode[{name}]"))
-        else:
-            failures.extend(dec_comp.check(cross_th, f"long_decode[{name}]"))
+        failures.extend(errors)
     fast_div, fast_err = check_fastpath_tokens(
         lp_run.decode_steps,
         lp_run.output_ids,
@@ -704,12 +682,16 @@ def _compare_long_65k_case(
     return (
         {
             "prompt_tokens": len(prompt_ids),
-            "first_ref_divergence": div,
+            "first_ref_divergence": dec_summary.get("first_ref_divergence"),
             "first_fastpath_divergence": fast_div,
             "mtp_drafted_tokens": fast_run.mtp_drafted_tokens,
             "mtp_accepted_tokens": fast_run.mtp_accepted_tokens,
             "prefill": pre_summary,
-            "decode": dec_summary,
+            "decode": dec_summary or None,
+            "decode_core_exception": dec_summary.get("decode_core_exception", False),
+            "decode_core_exception_eligible": dec_summary.get(
+                "decode_core_exception_eligible", False
+            ),
         },
         failures,
     )
@@ -717,9 +699,13 @@ def _compare_long_65k_case(
 
 def test_long_context_65k_sparse_parity(accuracy_env: AccuracyEnv) -> None:
     if not _flag_enabled(ENV_LONG_CONTEXT, default=accuracy_env.profile.name == "deepseek"):
+        if accuracy_env.require_full:
+            pytest.fail("Full coverage requires the 65K check")
         pytest.skip(f"65K long-context check disabled for profile {accuracy_env.profile.name!r}")
     ctx_limit = _server_context_limit(accuracy_env.server_info)
     if ctx_limit is not None and ctx_limit < LONG_65K_MIN_TOKENS:
+        if accuracy_env.require_full:
+            pytest.fail("Server context limit does not cover 65K")
         pytest.skip(f"Server context limit {ctx_limit} < {LONG_65K_MIN_TOKENS}")
     salt = f"long65k-{time.time_ns()}"
     summary: dict[str, Any] = {}
@@ -737,41 +723,14 @@ def test_long_context_65k_sparse_parity(accuracy_env: AccuracyEnv) -> None:
             (name, accuracy_env.adapter.tokenize(text), None)
             for name, text in build_long_context_specs().items()
         ]
-    for name, prompt_ids, case in targets:
-        metrics, case_failures = _compare_long_65k_case(accuracy_env, name, prompt_ids, case, salt)
+    for index, (name, prompt_ids, case) in enumerate(targets):
+        paired = replace(accuracy_env, adapter=accuracy_env.adapter.paired(index))
+        metrics, case_failures = _compare_long_65k_case(paired, name, prompt_ids, case, salt)
+        metrics["rank"] = paired.adapter.dp_rank
         summary[name] = metrics
         failures.extend(case_failures)
     accuracy_env.report["results"]["long_context_65k_sparse_parity"] = summary
     assert not failures, "\n".join(failures)
-
-
-@dataclass(frozen=True)
-class ChatStepRaw:
-    token_key: tuple[bytes, str]
-    logprob: float
-    top: tuple[tuple[tuple[bytes, str], float], ...]
-
-
-@dataclass(frozen=True)
-class ChatRun:
-    prompt_tokens: int
-    output_ids: tuple[int, ...]
-    steps: tuple[ChatStepRaw, ...]
-
-
-def _chat_token_key(entry: dict[str, Any]) -> tuple[bytes, str]:
-    tok = str(entry.get("token", ""))
-    raw = entry.get("bytes")
-    return (bytes(int(v) for v in raw) if isinstance(raw, list) else tok.encode("utf-8")), tok
-
-
-def _parse_chat_steps(raw_content: list[dict[str, Any]], width: int) -> tuple[ChatStepRaw, ...]:
-    out: list[ChatStepRaw] = []
-    for row in raw_content:
-        items = [(_chat_token_key(item), float(item["logprob"])) for item in row["top_logprobs"]]
-        ordered = sorted(items, key=lambda item: (-item[1], item[0]))[:width]
-        out.append(ChatStepRaw(_chat_token_key(row), float(row["logprob"]), tuple(ordered)))
-    return tuple(out)
 
 
 def _chat_steps_to_dists(
@@ -788,24 +747,42 @@ def _chat_steps_to_dists(
 
 
 def _check_chat_fastpath(
-    solo_steps: tuple[ChatStepRaw, ...],
-    solo_ids: tuple[int, ...],
-    conc_ids: tuple[int, ...],
+    solo: tuple[ChatRun, ChatRun],
+    conc_fast: ChatRun,
+    evidence: list[ChatRun] | ChatVocabulary,
     *,
     tie_margin: float,
     label: str,
 ) -> str | None:
-    div = first_divergence_index(solo_ids, conc_ids)
+    solo_lp, solo_fast = solo
+    if not solo_lp.prompt_ids == solo_fast.prompt_ids == conc_fast.prompt_ids:
+        raise ValueError(f"{label}: unscorable, different chat prompt IDs")
+    div = first_divergence_index(solo_fast.output_ids, conc_fast.output_ids)
     if div is None:
         return None
-    top = solo_steps[div].top
-    if len(top) >= MIN_TOP_CANDIDATES and (top[0][1] - top[1][1]) <= tie_margin:
-        return None
-    gap = f"{top[0][1] - top[1][1]:.4f}" if len(top) >= MIN_TOP_CANDIDATES else "n/a"
-    return (
-        f"{label}: fastpath diverged at step {div} "
-        f"(solo={solo_ids[div]}, conc={conc_ids[div]}, top1_gap={gap})"
-    )
+    history = solo_fast.output_ids[:div]
+    if solo_lp.output_ids[:div] != history:
+        return f"{label}: unscorable at step {div}, solo LP history diverged earlier"
+    top = solo_lp.steps[div].top
+    if isinstance(evidence, ChatVocabulary):
+        keys = {evidence.ids[key[0]]: key for key, _ in top}
+    else:
+        selected = {
+            (run.output_ids[div], run.steps[div].token_key)
+            for run in (solo_lp, *evidence)
+            if run.prompt_ids == solo_lp.prompt_ids and run.output_ids[:div] == history
+        }
+        keys = dict(selected)
+        if len(keys) != len(selected) or len(set(keys.values())) != len(keys):
+            return f"{label}: unscorable at step {div}, ambiguous chat token mapping"
+    values = dict(top)
+    for tid in (solo_fast.output_ids[div], conc_fast.output_ids[div]):
+        if tid not in keys or keys[tid] not in values:
+            return f"{label}: unscorable at step {div}, no aligned top score for ID {tid}"
+        gap = top[0][1] - values[keys[tid]]
+        if gap > tie_margin:
+            return f"{label}: fastpath diverged at step {div} (ID={tid}, gap={gap:.4f})"
+    return None
 
 
 def _run_chat_completion(
@@ -828,7 +805,13 @@ def _run_chat_completion(
     if top_k > 0:
         payload["logprobs"] = True
         payload["top_logprobs"] = top_k
-    body = adapter.client.ok_json("POST", "/v1/chat/completions", payload=payload)
+    body = adapter.observe("/v1/chat/completions", payload)
+    return _parse_chat_completion(body, max_tokens, top_k, vocab_size=adapter.vocab_size)
+
+
+def _parse_chat_completion(
+    body: dict[str, Any], max_tokens: int, top_k: int, *, vocab_size: int | None = None
+) -> ChatRun:
     choices = body.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
         raise RuntimeError(f"Expected 1 chat choice, got {choices!r}")
@@ -836,7 +819,12 @@ def _run_chat_completion(
     pt, ct = int(usage["prompt_tokens"]), int(usage["completion_tokens"])
     if pt <= 0 or ct != max_tokens:
         raise RuntimeError(f"Unexpected usage prompt={pt} completion={ct}")
-    output_ids = tuple(int(tid) for tid in choice["token_ids"])
+    prompt_ids = tuple(choice["prompt_token_ids"])
+    output_ids = tuple(choice["token_ids"])
+    if len(prompt_ids) != pt or usage["prompt_tokens_details"]["cached_tokens"] != 0:
+        raise ValueError("Chat prompt evidence is inconsistent or cached")
+    if any(type(tid) is not int or tid < 0 for tid in (*prompt_ids, *output_ids)):
+        raise ValueError("Invalid chat token ID")
     if len(output_ids) != max_tokens:
         raise RuntimeError(f"Expected {max_tokens} token_ids, got {len(output_ids)}")
     steps: tuple[ChatStepRaw, ...] = ()
@@ -844,13 +832,15 @@ def _run_chat_completion(
         raw_lp = (choice.get("logprobs") or {}).get("content")
         if not isinstance(raw_lp, list) or len(raw_lp) != max_tokens:
             raise RuntimeError(f"Expected {max_tokens} chat logprob steps, got {raw_lp!r}")
-        steps = _parse_chat_steps(raw_lp, top_k)
-    return ChatRun(prompt_tokens=pt, output_ids=output_ids, steps=steps)
+        steps = parse_chat_steps(raw_lp, top_k)
+        for step in _chat_steps_to_dists(steps, {}):
+            validate_step(step, vocab_size, greedy=True)
+    return ChatRun(prompt_ids=prompt_ids, output_ids=output_ids, steps=steps)
 
 
 def _run_saturation_wave(
     adapter: EngineAdapter, *, concurrency: int, nonce: int, top_k: int
-) -> tuple[list[tuple[int, str, ChatRun | None, str | None]], float]:
+) -> tuple[ChatWave, float]:
     barrier = threading.Barrier(concurrency, timeout=SATURATION_BARRIER_TIMEOUT)
     tag = "lp" if top_k > 0 else "fast"
     errors = (OSError, RuntimeError, ValueError, KeyError, TypeError, threading.BrokenBarrierError)
@@ -877,10 +867,17 @@ def _run_saturation_wave(
 
 def _evaluate_saturation_waves(
     solo: dict[str, tuple[ChatRun, ChatRun]],
-    lp_wave: list[tuple[int, str, ChatRun | None, str | None]],
-    fast_wave: list[tuple[int, str, ChatRun | None, str | None]],
+    lp_wave: ChatWave,
+    fast_wave: ChatWave,
     thresholds: Thresholds,
+    vocabulary: ChatVocabulary | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    if vocabulary is not None:
+        for lp, fast in solo.values():
+            vocabulary.verify(lp)
+            vocabulary.verify(fast)
+        vocabulary.verify_wave(lp_wave)
+        vocabulary.verify_wave(fast_wave)
     failures: list[str] = []
     stats = {
         "lp_errors": 0,
@@ -891,19 +888,27 @@ def _evaluate_saturation_waves(
         "head_max_abs_diff": 0.0,
         "hard_top1_mismatches": 0,
     }
+    witnesses: dict[str, list[ChatRun]] = {name: [] for name in solo}
     for idx, name, conc_lp, err in lp_wave:
         if err is not None or conc_lp is None:
             stats["lp_errors"] += 1
             failures.append(f"sat64_lp[lane={idx}:{name}]: {err}")
             continue
         solo_lp = solo[name][0]
+        if conc_lp.prompt_ids != solo_lp.prompt_ids:
+            failures.append(f"sat64_lp[lane={idx}:{name}]: different chat prompt IDs")
+            continue
+        if vocabulary is None:
+            witnesses[name].append(conc_lp)
         stats["lp_exact_output_matches"] += int(conc_lp.output_ids == solo_lp.output_ids)
         key_ids: dict[tuple[bytes, str], int] = {}
         solo_d = _chat_steps_to_dists(solo_lp.steps, key_ids)
         conc_d = _chat_steps_to_dists(conc_lp.steps, key_ids)
         div = first_divergence_index(solo_lp.output_ids, conc_lp.output_ids)
         plen = len(solo_d) if div is None else div + 1
-        comp = compare_sequences(solo_d[:plen], conc_d[:plen], tie_margin=thresholds.tie_margin)
+        comp = compare_sequences(
+            solo_d[:plen], conc_d[:plen], tie_margin=thresholds.tie_margin, decode=True
+        )
         stats["max_js"] = max(stats["max_js"], comp.max_js)
         stats["head_max_abs_diff"] = max(stats["head_max_abs_diff"], comp.head_max_abs_diff)
         stats["hard_top1_mismatches"] += comp.hard_top1_mismatches
@@ -913,12 +918,11 @@ def _evaluate_saturation_waves(
             stats["fast_errors"] += 1
             failures.append(f"sat64_fast[lane={idx}:{name}]: {err}")
             continue
-        solo_lp, solo_fast = solo[name]
-        stats["fast_exact_output_matches"] += int(conc_fast.output_ids == solo_fast.output_ids)
+        stats["fast_exact_output_matches"] += int(conc_fast.output_ids == solo[name][1].output_ids)
         fast_err = _check_chat_fastpath(
-            solo_lp.steps,
-            solo_fast.output_ids,
-            conc_fast.output_ids,
+            solo[name],
+            conc_fast,
+            vocabulary or witnesses[name],
             tie_margin=thresholds.tie_margin,
             label=f"sat64_fast[lane={idx}:{name}]",
         )
@@ -929,11 +933,25 @@ def _evaluate_saturation_waves(
 
 def test_concurrent_64way_chat_saturation(accuracy_env: AccuracyEnv) -> None:
     if not _flag_enabled(ENV_CONCURRENT_64, default=accuracy_env.profile.name == "deepseek"):
+        if accuracy_env.require_full:
+            pytest.fail("Full coverage requires the saturation check")
         pytest.skip(f"64-way saturation check disabled for profile {accuracy_env.profile.name!r}")
     conc_raw = os.environ.get(ENV_SATURATION_CONCURRENCY, "").strip()
     concurrency = int(conc_raw) if conc_raw else SATURATION_CONCURRENCY
     if concurrency < 1:
         raise ValueError(f"{ENV_SATURATION_CONCURRENCY} must be >= 1, got {concurrency}")
+    vocabulary = accuracy_env.vocabulary or chat_vocabulary(
+        accuracy_env.server_info, accuracy_env.adapter.model
+    )
+    if accuracy_env.require_full:
+        assert concurrency == SATURATION_CONCURRENCY, "Full coverage requires 64-way saturation"
+        assert vocabulary is not None, "Full coverage requires a pinned chat tokenizer"
+    if vocabulary is not None:
+        accuracy_env.report["chat_tokenizer"] = {
+            "path": str(vocabulary.path),
+            "sha256": vocabulary.sha256,
+            "unique_bytes": len(vocabulary.ids),
+        }
     nonce = time.time_ns()
     solo = {
         name: (
@@ -961,7 +979,7 @@ def test_concurrent_64way_chat_saturation(accuracy_env: AccuracyEnv) -> None:
         accuracy_env.adapter, concurrency=concurrency, nonce=nonce, top_k=0
     )
     metrics, failures = _evaluate_saturation_waves(
-        solo, lp_wave, fast_wave, accuracy_env.profile.concurrent
+        solo, lp_wave, fast_wave, accuracy_env.profile.concurrent, vocabulary
     )
     accuracy_env.report["results"]["concurrent_64way_chat_saturation"] = {
         "concurrency": concurrency,

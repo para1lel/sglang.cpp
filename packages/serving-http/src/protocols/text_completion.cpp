@@ -31,7 +31,9 @@ constexpr auto add_arr = [](Str& s, Sv pfx, Sz n, const auto& fn) {
 };
 
 constexpr auto ids_json = [](const int* ids, Sz n) {
-    Str o = "[";
+    Str o;
+    o.reserve((n * 8U) + 2U);
+    o += '[';
     append_ids(o, ids, n);
     o += ']';
     return o;
@@ -392,14 +394,22 @@ struct TextResponse {
         const bool ud = x.reason != nullptr || pa.has_value();
         const int top = rq->options.generated_top_logprobs;
         const ChatOutputEvent raw{K::content, x.text, 0, ""};
+        const bool has_text = !rq->chat;
+        const bool has_msg = rq->chat && !rq->stream;
+        const bool has_delta = rq->chat && rq->stream;
+        const bool has_lp = top >= 0;
+        const bool has_tids = rq->return_token_ids;
+        const bool has_pids = rq->return_token_ids && first && !rq->media;
+        JVal text_val(nullptr);
+        if (has_text)
+            text_val = first && ec != nullptr ? JVal(*ec + Str(x.text)) : JVal(x.text);
         return jk(
-            "index", ix, "text",
-            J(!rq->chat, first && ec != nullptr ? *ec + Str(x.text) : Str(x.text)), "message",
-            J(rq->chat && !rq->stream, R(msg_json(x.text))), "delta",
-            J(rq->chat && rq->stream, R(delta_json(ud ? x.delta : &raw, x.call_id))), "logprobs",
-            J(top >= 0, R(lp_json(x, first ? ps.get() : nullptr, top))), "token_ids",
-            J(rq->return_token_ids, R(ids_json(x.ids, x.count))), "prompt_token_ids",
-            J(rq->return_token_ids && first && !rq->media, R(ids_json(pr->data(), pr->size()))),
+            "index", ix, "text", J(has_text, std::move(text_val)), "message",
+            J(has_msg, R(has_msg ? msg_json(x.text) : Str{})), "delta",
+            J(has_delta, R(has_delta ? delta_json(ud ? x.delta : &raw, x.call_id) : Str{})),
+            "logprobs", J(has_lp, R(has_lp ? lp_json(x, first ? ps.get() : nullptr, top) : Str{})),
+            "token_ids", J(has_tids, R(has_tids ? ids_json(x.ids, x.count) : Str{})),
+            "prompt_token_ids", J(has_pids, R(has_pids ? ids_json(pr->data(), pr->size()) : Str{})),
             "finish_reason", x.reason != nullptr ? JVal(x.reason) : JVal(nullptr));
     }
 
@@ -789,7 +799,15 @@ void complete_chat_req(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv 
 }
 
 void append_ids(Str& out, const int* ids, Sz n) {
-    add_arr(out, "", n, [&](Sz i) { out += tos(ids[i]); });
+    if (n == 0U)
+        return;
+    out.reserve(out.size() + (n * 8U));
+    std::array<char, 16> buf{};
+    for (Sz i = 0; i < n; ++i) {
+        if (i != 0U)
+            out += ',';
+        out.append(buf.data(), std::to_chars(buf.data(), buf.data() + buf.size(), ids[i]).ptr);
+    }
 }
 
 void append_score(Str& out, float v) {

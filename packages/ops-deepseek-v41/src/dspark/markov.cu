@@ -18,18 +18,18 @@ constexpr int32_t tiles = (vocabulary + tok_per_tile - 1) / tok_per_tile;
 constexpr int32_t stripes = vocabulary / threads, stripes_per_tile = 16;
 constexpr int32_t prefixes = (stripes + warp_w - 1) / warp_w;
 static_assert(vocabulary % threads == 0 && tiles == warp_w && vocabulary % m_tile_cols == 0 &&
-              (sizeof(double) * threads * prefixes) + (sizeof(float) * tiles) +
+              (sizeof(float) * threads * prefixes) + (sizeof(float) * tiles) +
                       (sizeof(int32_t) * threads) <=
                   sizeof(uint16_t) * draft_block_size * hidden_width);
 using MaxRed = cub::BlockReduce<float, threads>;
 using TokRed = cub::BlockReduce<int32_t, threads>;
-using MassScan = cub::BlockScan<double, threads>;
+using MassScan = cub::BlockScan<float, threads>;
 struct MarkovIn {
     const __nv_bfloat16 *embed, *head;
     const int32_t* prev;
 };
 struct SampleWs {
-    double* cum;
+    float* cum;
     float* maxv;
     int32_t* greedy;
 };
@@ -127,11 +127,15 @@ __global__ void tile_maximum(const float* logits, float* maxv, SampleShape sh) {
     const auto b = t * tok_per_tile;
     const auto e = min(b + tok_per_tile, vocabulary);
     const auto tid = static_cast<int32_t>(threadIdx.x);
-    const auto* vals = logits + ((first_row(sh) + row) * vocabulary);
+    const auto* vals = logits + ((first_row(sh) + row) * vocabulary) + b;
     __shared__ MaxRed::TempStorage sc;
     float mx = -CUDART_INF_F;
-    for (int32_t tok = b + tid; tok < e; tok += threads)
-        mx = fmaxf(mx, vals[tok]);
+    const auto n4 = (e - b) / 4;
+    const auto* v4 = reinterpret_cast<const float4*>(vals);
+    for (int32_t i = tid; i < n4; i += threads) {
+        const float4 q = v4[i];
+        mx = fmaxf(mx, fmaxf(fmaxf(q.x, q.y), fmaxf(q.z, q.w)));
+    }
     mx = MaxRed(sc).Reduce(mx, cuda::maximum<>{});
     if (tid == 0)
         maxv[(row * tiles) + t] = mx;
@@ -141,6 +145,32 @@ __device__ float row_maximum(const float* maxv, int32_t tid) {
     for (int32_t d = warp_w / 2; d > 0; d /= 2)
         mx = fmaxf(mx, __shfl_down_sync(0xffffffffU, mx, d));
     return __shfl_sync(0xffffffffU, mx, 0);
+}
+struct GreedyCtx {
+    const float* w;
+    int32_t* dst;
+    float mx;
+    int32_t first, tid;
+};
+__device__ __forceinline__ void weight_greedy(GreedyCtx ctx) {
+    __shared__ int32_t gtok[stripes_per_tile][stripes_per_tile];
+    const int32_t sub = ctx.tid / stripes_per_tile;
+    const int32_t s = ctx.tid % stripes_per_tile;
+    if (sub < 0 || sub >= stripes_per_tile || s < 0 || s >= stripes_per_tile)
+        __builtin_unreachable();
+    int32_t tok = vocabulary;
+    for (int32_t st = sub; st < stripes && tok == vocabulary; st += stripes_per_tile)
+        if (const int32_t idx = (st * threads) + ctx.first + s; ctx.w[idx] == ctx.mx)
+            tok = idx;
+    gtok[s][sub] = tok;
+    __syncthreads();
+    if (ctx.tid < stripes_per_tile) {
+        int32_t best = vocabulary;
+#pragma unroll
+        for (int32_t k = 0; k < stripes_per_tile; ++k)
+            best = min(best, gtok[ctx.tid][k]);
+        ctx.dst[ctx.first + ctx.tid] = best;
+    }
 }
 __global__ __launch_bounds__(threads) void weight_prefixes(float* logits, const DraftDraws* draws,
                                                            SampleWs ws, SampleShape sh) {
@@ -157,31 +187,72 @@ __global__ __launch_bounds__(threads) void weight_prefixes(float* logits, const 
     if (!isfinite(mx))
         return;
     if (temp == 0.0) {
-        if (tid < stripes_per_tile) {
-            int32_t tok = vocabulary;
-            for (int32_t i = first + tid; i < vocabulary && tok == vocabulary; i += threads)
-                if (w[i] == mx)
-                    tok = i;
-            ws.greedy[(row * threads) + first + tid] = tok;
-        }
+        weight_greedy({w, &ws.greedy[row * threads], mx, first, tid});
         return;
     }
-    __shared__ float tile[stripes * stripes_per_tile];
+    const auto inv_temp = static_cast<float>(1.0 / temp);
+    __shared__ float tile[stripes_per_tile][stripes];
     for (int32_t i = tid; i < stripes * stripes_per_tile; i += threads) {
-        const int32_t tok = ((i / stripes_per_tile) * threads) + first + (i % stripes_per_tile);
-        const float wt = expf(static_cast<float>((static_cast<double>(w[tok]) - mx) / temp));
-        w[tok] = tile[i] = wt;
+        const int32_t st = i / stripes_per_tile;
+        const int32_t s = i % stripes_per_tile;
+        const int32_t tok = (st * threads) + first + s;
+        const float wt = expf((w[tok] - mx) * inv_temp);
+        w[tok] = tile[s][st] = wt;
     }
     __syncthreads();
-    if (tid < stripes_per_tile) {
-        auto* pref = &ws.cum[((row * threads) + first + tid) * prefixes];
-        double tot = 0.0;
-        for (int32_t i = 0; i < stripes; ++i) {
-            tot += tile[(i * stripes_per_tile) + tid];
-            if ((i + 1) % warp_w == 0 || i + 1 == stripes)
-                pref[i / warp_w] = tot;
+    __shared__ float bsum[stripes_per_tile][prefixes];
+    const int32_t warp = tid / warp_w;
+    const int32_t lane = tid % warp_w;
+    for (int32_t idx = warp; idx < stripes_per_tile * prefixes; idx += threads / warp_w) {
+        const int32_t s = idx / prefixes;
+        const int32_t blk = idx % prefixes;
+        const int32_t st = (blk * warp_w) + lane;
+        float v = st < stripes ? tile[s][st] : 0.0F;
+#pragma unroll
+        for (int32_t d = warp_w / 2; d > 0; d /= 2)
+            v += __shfl_xor_sync(0xffffffffU, v, d);
+        if (lane == 0)
+            bsum[s][blk] = v;
+    }
+    __syncthreads();
+    const int32_t s = tid / prefixes;
+    const int32_t blk = tid % prefixes;
+    float val = bsum[s][blk];
+#pragma unroll
+    for (int32_t d = 1; d < prefixes; d *= 2) {
+        const float u = __shfl_up_sync(0xffffffffU, val, d, prefixes);
+        if (blk >= d)
+            val += u;
+    }
+    ws.cum[(((row * threads) + first + s) * prefixes) + blk] = val;
+}
+struct StripeScan {
+    const float *w, *pref;
+    int32_t tid;
+    float loc;
+};
+__device__ int32_t scan_stripe_token(StripeScan sc) {
+    int32_t blk = 0;
+    while (blk < prefixes - 1 && sc.pref[blk] <= sc.loc)
+        ++blk;
+    float acc = blk == 0 ? 0.0F : sc.pref[blk - 1];
+    int32_t last_nz = -1;
+    for (int32_t s = blk * warp_w, end = min((blk + 1) * warp_w, stripes); s < end; ++s) {
+        const auto tok = sc.tid + (s * threads);
+        const float wt = sc.w[tok];
+        acc += wt;
+        if (wt > 0.0F) {
+            last_nz = tok;
+            if (acc > sc.loc)
+                return tok;
         }
     }
+    if (last_nz >= 0)
+        return last_nz;
+    for (int32_t s = stripes - 1; s >= 0; --s)
+        if (const auto tok = sc.tid + (s * threads); sc.w[tok] > 0.0F)
+            return tok;
+    return -1;
 }
 __global__ __launch_bounds__(threads) void select_token(const float* logits,
                                                         const DraftDraws* draws, SampleWs ws,
@@ -196,7 +267,7 @@ __global__ __launch_bounds__(threads) void select_token(const float* logits,
     const auto* w = logits + ((first_row(sh) + row) * vocabulary);
     __shared__ TokRed::TempStorage tok_sc;
     __shared__ MassScan::TempStorage mass_sc;
-    __shared__ double ends[threads];
+    __shared__ float ends[threads];
     __shared__ int32_t win_stripe;
     if (tid == 0)
         tokens[row] = -1;
@@ -209,31 +280,21 @@ __global__ __launch_bounds__(threads) void select_token(const float* logits,
         return;
     }
     const auto* pref = &ws.cum[((row * threads) + tid) * prefixes];
-    const double sub = pref[prefixes - 1];
+    const float sub = pref[prefixes - 1];
     MassScan(mass_sc).InclusiveSum(sub, ends[tid]);
     __syncthreads();
-    const double mass = ends[threads - 1];
-    const double thresh = fmin(draws[row].uniform[sh.step] * mass, nextafter(mass, 0.0));
+    const float mass = ends[threads - 1];
+    const float thresh =
+        fminf(static_cast<float>(draws[row].uniform[sh.step]) * mass, nextafterf(mass, 0.0F));
     const int32_t win =
-        TokRed(tok_sc).Reduce(sub > 0.0 && thresh < ends[tid] ? tid : threads, cuda::minimum<>{});
+        TokRed(tok_sc).Reduce(sub > 0.0F && thresh < ends[tid] ? tid : threads, cuda::minimum<>{});
     if (tid == 0)
         win_stripe = win;
     __syncthreads();
     if (tid != win_stripe)
         return;
-    const double loc = fmin(thresh - (tid == 0 ? 0.0 : ends[tid - 1]), nextafter(sub, 0.0));
-    int32_t blk = 0;
-    while (blk < prefixes - 1 && pref[blk] <= loc)
-        ++blk;
-    double acc = blk == 0 ? 0.0 : pref[blk - 1];
-    for (int32_t s = blk * warp_w, end = min((blk + 1) * warp_w, stripes); s < end; ++s) {
-        const auto tok = tid + (s * threads);
-        acc += w[tok];
-        if (w[tok] > 0.0F && acc > loc) {
-            tokens[row] = tok;
-            return;
-        }
-    }
+    const float loc = fminf(thresh - (tid == 0 ? 0.0F : ends[tid - 1]), nextafterf(sub, 0.0F));
+    tokens[row] = scan_stripe_token({w, pref, tid, loc});
 }
 __global__ void select_branch(const int32_t* active, int32_t target,
                               cudaGraphConditionalHandle handle) {
@@ -332,8 +393,8 @@ cudaError_t draft_sample_bucket(const DraftSamplingBatch* batch_ptr, int32_t buc
         return cudaErrorInvalidValue;
     const auto& batch = *batch_ptr;
     const auto n = static_cast<int64_t>(bucket);
-    auto* cum = static_cast<double*>(batch.scratch);
-    auto* maxv = reinterpret_cast<float*>(cum + (n * threads * prefixes));
+    auto* cum = static_cast<float*>(batch.scratch);
+    auto* maxv = cum + (n * threads * prefixes);
     const SampleWs ws{cum, maxv, reinterpret_cast<int32_t*>(maxv + (n * tiles))};
     constexpr auto mma_blks = vocabulary / m_tile_cols;
     for (int32_t step = 0; step < draft_block_size; ++step) {

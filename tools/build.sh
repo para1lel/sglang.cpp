@@ -109,7 +109,7 @@ network=()
 if [[ "$offline" == y ]]; then
     pixi_flags=(--offline --locked --no-install)
 else
-    proxy=${all_proxy:-${ALL_PROXY:-http://127.0.0.1:7890}}
+    proxy=${all_proxy:-${ALL_PROXY:-http://127.0.0.1:12233}}
     network=(http_proxy="${http_proxy:-${HTTP_PROXY:-$proxy}}"
              https_proxy="${https_proxy:-${HTTPS_PROXY:-$proxy}}" all_proxy="$proxy")
 fi

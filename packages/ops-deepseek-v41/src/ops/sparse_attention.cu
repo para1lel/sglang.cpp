@@ -1,12 +1,14 @@
 #include "sglang/ops_deepseek_v41/detail/ops.h"
 #include "sglang/ops_deepseek_v41/detail/internal.h"
 #include <cuda.h>
+#include <cuda/ptx>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 namespace sglang::deepseek_v41 {
@@ -22,16 +24,17 @@ using i64t = int64_t;
 template <class T, class U> __host__ __device__ constexpr T as(const U& v) {
     return static_cast<T>(v);
 }
-__device__ __forceinline__ u16 bf_bits(float v) {
+template <class T, class U> __host__ __device__ __forceinline__ T rc(U p) {
+    return reinterpret_cast<T>(p);
+}
+__device__ __forceinline__ u16 bf16_u(float v) {
     return __bfloat16_as_ushort(__float2bfloat16(v));
 }
-constexpr i32t kWarps = 4, kWarp = 32, kThreads = kWarps * kWarp, kTile = 16,
-               kStride = head_width + 8, kValFrags = head_width / (kWarps * 8), kHeads = 64,
-               kGroupHeads = 8, kRotary = 64, kQuant = 32, kSwa = 128, kSplit = 64,
-               kPartStride = head_width + 2, kElems = sizeof(uint4) / sizeof(u16),
-               kGroups = head_width / kElems, kRpb = kThreads / kGroups,
-               kTop = max_index_topk + kSwa, kMaxRetLanes = 64, kLaneRecs = 136, kWinTile = 4,
-               kWinBlks = kLaneRecs / kWinTile;
+constexpr i32t kWarps = 4, kWarp = 32, kThreads = 128, kTile = 16, kD = head_width,
+               kStride = kD + 8, kValFrags = kD / 32, kHeads = 64, kGroupHeads = 8, kRotary = 64,
+               kQuant = 32, kSwa = 128, kSplit = 64, kPartStride = kD + 2, kElems = 8,
+               kGroups = kD / kElems, kRpb = kThreads / kGroups, kTop = max_index_topk + kSwa,
+               kMaxRetLanes = 64, kLaneRecs = 136, kWinTile = 17, kWinBlks = kLaneRecs / kWinTile;
 constexpr u32 kFull = 0xffffffffU;
 constexpr float kLog2E = 1.4426950408889634F, kFastScale = 0.04419417382415922F;
 struct AttentionTile {
@@ -43,10 +46,10 @@ struct Numerator {
     float v[4];
 };
 struct PackedInputs {
-    const bf16* query;
+    const bf16* q;
     const QuerySpan* spans;
-    const i32t* selected;
-    const float* rotary;
+    const i32t* sel;
+    const float* rot;
 };
 struct PackedPart {
     i32t row, head, split, splits, heads;
@@ -58,24 +61,24 @@ struct RetScratch {
     u8* win_rec;
     i32t *win_ids, *glob_ids;
 };
-__device__ __forceinline__ uint4 load_a(const u16* data) {
+__device__ __forceinline__ uint4 load_a(const u16* d) {
     uint4 v;
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "r"(as<u32>(__cvta_generic_to_shared(data)))
+                 : "r"(as<u32>(__cvta_generic_to_shared(d)))
                  : "memory");
     return v;
 }
-template <bool Trans> __device__ __forceinline__ uint2 load_b(const u16* data) {
+template <bool Trans> __device__ __forceinline__ uint2 load_b(const u16* d) {
     uint2 v;
-    const auto sm = as<u32>(__cvta_generic_to_shared(data));
+    const auto sm = as<u32>(__cvta_generic_to_shared(d));
     if constexpr (Trans)
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];"
                      : "=r"(v.x), "=r"(v.y)
                      : "r"(sm)
                      : "memory");
     else
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                      : "=r"(v.x), "=r"(v.y)
                      : "r"(sm)
                      : "memory");
@@ -83,7 +86,7 @@ template <bool Trans> __device__ __forceinline__ uint2 load_b(const u16* data) {
 }
 __device__ __forceinline__ void mma(Numerator& s, uint4 a, uint2 b) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         : "+f"(s.v[0]), "+f"(s.v[1]), "+f"(s.v[2]), "+f"(s.v[3])
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
@@ -127,23 +130,6 @@ template <bool Interleaved = false> __device__ void score_tile(AttentionTile& ti
                     ? (first.v[(h * 2) + i] + dot.v[(h * 2) + i]) * scale
                     : -CUDART_INF_F;
 }
-__device__ void normalize_tile(AttentionTile& tile) {
-    const i32t h = as<i32t>(threadIdx.x) / 8;
-    const i32t lane = as<i32t>(threadIdx.x) % 8;
-    const i32t col = lane * 2;
-    const float a = tile.scores[h][col];
-    const float b = tile.scores[h][col + 1];
-    const float prior = tile.maxima[h];
-    const float m = shfl_red<true>(fmaxf(prior, fmaxf(a, b)));
-    const float u = m == -CUDART_INF_F ? 0.0F : expf(a - m);
-    const float v = m == -CUDART_INF_F ? 0.0F : expf(b - m);
-    tile.probs[h][col] = bf_bits(u), tile.probs[h][col + 1] = bf_bits(v);
-    const float mass = shfl_red<false>(u + v);
-    if (lane == 0) {
-        const float ret = prior == m ? 1.0F : expf(prior - m);
-        tile.maxima[h] = m, tile.retention[h] = ret, tile.mass[h] = fmaf(tile.mass[h], ret, mass);
-    }
-}
 __device__ void accumulate_tile(const AttentionTile& tile, Numerator (&out)[kValFrags]) {
     const i32t lane = as<i32t>(threadIdx.x) % kWarp;
     const i32t warp = as<i32t>(threadIdx.x) / kWarp;
@@ -158,27 +144,42 @@ __device__ void accumulate_tile(const AttentionTile& tile, Numerator (&out)[kVal
         mma(acc, p, load_b<true>(&tile.kv[lane % 16][as<i64t>(warp + (i * kWarps)) * 8]));
     }
 }
-__device__ unsigned unpack_pair(const __half2& in, float scale) {
-    const auto v = __half22float2(in);
-    const auto b = as<__nv_bfloat162_raw>(__floats2bfloat162_rn(v.x * scale, v.y * scale));
-    return as<unsigned>(b.x) | (as<unsigned>(b.y) << 16U);
+struct Fp8Pair {
+    u64 d;
+    u16 sc;
+};
+__device__ __forceinline__ u32 cvt_fp8x2(Fp8Pair p) {
+    u32 o{};
+    asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0,%1,%2;"
+        : "=r"(o)
+        : "h"(as<u16>(p.d)), "h"(p.sc));
+    return o;
 }
-__device__ uint4 unpack_kv(const u8* rec, i32t grp, bool global) {
-    unsigned p[4];
-    float s = __uint_as_float(as<u32>(rec[head_width + (grp / 4)]) << 23U);
+__device__ uint4 load_record(const u8* rec, bool global, int g) {
+    if (rec == nullptr)
+        return {};
     if (global) {
-        __nv_fp8_e4m3 sc{};
-        sc.__x = rec[(head_width / 2) + (grp / 2)], s = as<float>(sc);
+        const auto bits = rc<const u32*>(rec)[g];
+        u32 sc{};
+        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;"
+            : "=r"(sc)
+            : "h"(as<u16>(rec[(head_width / 2) + (g / 2)] * 257U)));
+        const auto u4 = [sc](u32 d) {
+            const auto b = __nv_cvt_fp4x2_to_bf162raw(as<u8>(d), __NV_E2M1);
+            u32 o{};
+            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(o) : "r"(u32{b.x} | (u32{b.y} << 16)), "r"(sc));
+            return o;
+        };
+        return {u4(bits), u4(bits >> 8U), u4(bits >> 16U), u4(bits >> 24U)};
     }
-    const u64 bits = global ? u64{reinterpret_cast<const u32*>(rec)[grp]}
-                            : reinterpret_cast<const u64*>(rec)[grp];
-#pragma unroll
-    for (u32 i = 0; i < 4; ++i)
-        p[i] =
-            unpack_pair(global ? __nv_cvt_fp4x2_to_halfraw2(as<u8>(bits >> (i * 8U)), __NV_E2M1)
-                               : __nv_cvt_fp8x2_to_halfraw2(as<u16>(bits >> (i * 16U)), __NV_E4M3),
-                        s);
-    return {p[0], p[1], p[2], p[3]};
+    const auto bits = rc<const u64*>(rec)[g];
+    const auto sc = as<u16>(rec[kD + (g / 4)] * 257U);
+    return {
+        cvt_fp8x2({bits, sc}),
+        cvt_fp8x2({bits >> 16U, sc}),
+        cvt_fp8x2({bits >> 32U, sc}),
+        cvt_fp8x2({bits >> 48U, sc}),
+    };
 }
 __device__ float* partial_at(float* ws, PackedPart p) {
     return ws + (((((as<i64t>(p.row) * p.splits) + p.split) * p.heads) + p.head) * kPartStride);
@@ -195,19 +196,19 @@ __device__ void stage_query(AttentionTile& tile, const bf16* query, const float*
         const i32t col = (i % kGroups) * kElems;
         auto* out = tile.query[i / kGroups] + col;
         if (trig == nullptr || col < head_width - kRotary) {
-            *reinterpret_cast<uint4*>(out) = reinterpret_cast<const uint4*>(query)[i];
+            *rc<uint4*>(out) = rc<const uint4*>(query)[i];
         } else {
             const auto* in = query + (as<i64t>(i) * kElems);
             const i32t basis = (col - (head_width - kRotary)) / 2;
 #pragma unroll
             for (i32t p = 0; p < kElems / 2; ++p) {
-                const size_t idx = size_t{as<u32>(p)} * 2;
-                const float a = __bfloat162float(in[idx]);
-                const float b = __bfloat162float(in[idx + 1]);
+                const size_t ix = size_t{as<u32>(p)} * 2;
+                const float a = __bfloat162float(in[ix]);
+                const float b = __bfloat162float(in[ix + 1]);
                 const float c = trig[basis + p];
                 const float s = trig[(kRotary / 2) + basis + p];
-                out[idx] = bf_bits(single_block ? fmaf(a, c, b * -s) : fmaf(b, -s, a * c)),
-                out[idx + 1] = bf_bits(fmaf(a, s, b * c));
+                out[ix] = bf16_u(single_block ? fmaf(a, c, b * -s) : fmaf(b, -s, a * c)),
+                out[ix + 1] = bf16_u(fmaf(a, s, b * c));
             }
         }
     }
@@ -225,50 +226,10 @@ __device__ void stage_kv(AttentionTile& tile, CacheView c, QuerySpan span, const
         tile.records[t] = rec;
     }
     __syncthreads();
-    for (i32t i = t; i < kTile * kGroups; i += kThreads) {
-        const i32t k = i / kGroups;
-        const i32t g = i % kGroups;
-        const auto* r = tile.records[k];
-        *reinterpret_cast<uint4*>(tile.kv[k] + (as<i64t>(g) * kElems)) =
-            r == nullptr ? uint4{} : unpack_kv(r, g, first + k < top);
-    }
+    for (i32t i = t; i < kTile * kGroups; i += kThreads)
+        *rc<uint4*>(tile.kv[i / kGroups] + (as<i64t>(i % kGroups) * kElems)) =
+            load_record(tile.records[i / kGroups], first + (i / kGroups) < top, i % kGroups);
     __syncthreads();
-}
-struct DraftAttnSpec {
-    i32t heads;
-    float scale;
-};
-__global__ void draft_window_kernel(const bf16* query, const float* sink, const QuerySpan* spans,
-                                    CacheView cache, bf16* output, DraftAttnSpec spec) {
-    __shared__ AttentionTile tile;
-    const i32t row = as<i32t>(blockIdx.x);
-    const i32t first_head = as<i32t>(blockIdx.y) * kTile;
-    const i64t off = ((as<i64t>(row) * spec.heads) + first_head) * head_width;
-    const QuerySpan span = spans[row];
-    Numerator acc[kValFrags]{};
-    stage_query(tile, query + off, nullptr), __syncthreads();
-    for (i32t first = 0; first < span.swa_end - span.swa_first; first += kTile)
-        stage_kv(tile, cache, span, nullptr, 0, first), score_tile(tile, spec.scale),
-            __syncthreads(), normalize_tile(tile), __syncthreads(), accumulate_tile(tile, acc),
-            __syncthreads();
-    const i32t lane = as<i32t>(threadIdx.x) % kWarp;
-    const i32t warp = as<i32t>(threadIdx.x) / kWarp;
-    for (i32t half = 0; half < 2; ++half) {
-        const i32t h = (lane / 4) + (half * 8);
-        const float sv = sink[first_head + h];
-        const float m = fmaxf(tile.maxima[h], sv);
-        const float ret = tile.mass[h] > 0.0F ? expf(tile.maxima[h] - m) : 0.0F;
-        const float tot = fmaf(tile.mass[h], ret, m == -CUDART_INF_F ? 0.0F : expf(sv - m));
-        const float norm = tot > 0.0F ? ret / tot : 0.0F;
-#pragma unroll
-        for (i32t i = 0; i < kValFrags; ++i) {
-            const i32t col = ((warp + (i * kWarps)) * 8) + ((lane % 4) * 2);
-            const i64t hoff = off + (as<i64t>(h) * head_width) + col;
-            const size_t hv = size_t{as<u32>(half)} * 2;
-            output[hoff] = __float2bfloat16(acc[i].v[hv] * norm),
-            output[hoff + 1] = __float2bfloat16(acc[i].v[hv + 1] * norm);
-        }
-    }
 }
 __device__ void normalize_split(AttentionTile& tile, i32t count, float (&scores)[kTile][kSplit],
                                 float log2_scale) {
@@ -316,12 +277,12 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
                            })[head_width + 1] = 0.0F;
         return;
     }
-    const i64t off = ((as<i64t>(part.row) * part.heads) + part.head) * head_width;
-    const i32t* ids = top == 0 ? nullptr : in.selected + (as<i64t>(part.row) * plan.top_k);
+    const i64t off = ((as<i64t>(part.row) * part.heads) + part.head) * kD;
+    const i32t* ids = top == 0 ? nullptr : in.sel + (as<i64t>(part.row) * plan.top_k);
     Numerator acc[kValFrags]{};
     const bool single = !Mixed && single_swa_prefill(span);
-    stage_query(tile, in.query + off, in.rotary + (as<i64t>(part.row) * kRotary), single),
-        __syncthreads();
+    stage_query(tile, in.q + off, in.rot + (as<i64t>(part.row) * kRotary), single);
+    __syncthreads();
     for (i32t first = begin; first < end; first += kTile) {
         stage_kv(tile, plan.cache, span, ids, top, first);
         single ? score_tile<true>(tile, 1.0F) : score_tile(tile, plan.scale), __syncthreads();
@@ -329,14 +290,13 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
             scores[i / kTile][first - begin + (i % kTile)] = tile.scores[i / kTile][i % kTile];
         __syncthreads();
     }
-    normalize_split(tile, end - begin, scores, single ? plan.scale * kLog2E : 0.0F),
-        __syncthreads();
-    for (i32t first = begin; first < end; first += kTile) {
+    normalize_split(tile, end - begin, scores, single ? plan.scale * kLog2E : 0.0F);
+    __syncthreads();
+    for (i32t f = begin; f < end; f += kTile) {
         if (end - begin > kTile)
-            stage_kv(tile, plan.cache, span, ids, top, first);
+            stage_kv(tile, plan.cache, span, ids, top, f);
         for (i32t i = t; i < kTile * kTile; i += kThreads)
-            tile.probs[i / kTile][i % kTile] =
-                bf_bits(scores[i / kTile][first - begin + (i % kTile)]);
+            tile.probs[i / kTile][i % kTile] = bf16_u(scores[i / kTile][f - begin + (i % kTile)]);
         __syncthreads(), accumulate_tile(tile, acc);
     }
     const i32t lane = t % kWarp;
@@ -346,7 +306,7 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
         const i32t h = (lane / 4) + (half * 8);
         auto* out = partial_at(ws, {part.row, part.head + h, part.split, part.splits, part.heads});
         if (t < 32 && lane % 4 == 0)
-            out[head_width] = tile.maxima[h], out[head_width + 1] = tile.mass[h];
+            out[kD] = tile.maxima[h], out[kD + 1] = tile.mass[h];
 #pragma unroll
         for (i32t i = 0; i < kValFrags; ++i) {
             const i32t col = ((warp + (i * kWarps)) * 8) + ((lane % 4) * 2);
@@ -358,25 +318,25 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
 __device__ float2 combine_splits(float* ws, float sink, PackedPart p, i32t col) {
     float m = sink;
     for (i32t s = 0; s < p.splits; ++s)
-        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits, p.heads});
-            d[head_width + 1] > 0.0F)
-            m = fmaxf(m, d[head_width]);
+        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits, p.heads}); d[kD + 1] > 0.0F)
+            m = fmaxf(m, d[kD]);
     if (m == -CUDART_INF_F)
         return {0.0F, 0.0F};
     float mass = expf(sink - m);
     float num = 0.0F;
-    for (i32t s = 0; s < p.splits; ++s)
-        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits, p.heads});
-            d[head_width + 1] > 0.0F) {
-            const float ret = expf(d[head_width] - m);
-            mass = fmaf(d[head_width + 1], ret, mass), num = fmaf(d[col], ret, num);
+    for (i32t s = 0; s < p.splits; ++s) {
+        const auto* d = partial_at(ws, {p.row, p.head, s, p.splits, p.heads});
+        if (d[kD + 1] > 0.0F) {
+            const float r = expf(d[kD] - m);
+            mass = fmaf(d[kD + 1], r, mass), num = fmaf(d[col], r, num);
         }
+    }
     return {num, mass > 0.0F ? __fdividef(1.0F, mass) : 0.0F};
 }
 template <bool Mixed = false>
 __global__ void pack_packed_output(float* ws, const float* sink, PackedInputs in,
                                    SparseAttentionOutput out, i32t splits, i32t heads) {
-    constexpr i32t chunks = head_width / kQuant;
+    constexpr i32t chunks = kD / kQuant;
     const i32t row = as<i32t>(blockIdx.x);
     const i32t t = as<i32t>(threadIdx.x);
     const i32t lane = t % kWarp;
@@ -387,17 +347,14 @@ __global__ void pack_packed_output(float* ws, const float* sink, PackedInputs in
     const bool single = !Mixed && single_swa_prefill(in.spans[row]);
     float2 red{0.0F, 0.0F};
     if (single) {
-        if (const auto* d = partial_at(ws, part); d[head_width + 1] != 0.0F)
-            red = {
-                d[col],
-                __fdividef(1.0F, d[head_width + 1] + exp2f((sink[head] * kLog2E) - d[head_width])),
-            };
+        if (const auto* d = partial_at(ws, part); d[kD + 1] != 0.0F)
+            red = {d[col], __fdividef(1.0F, d[kD + 1] + exp2f((sink[head] * kLog2E) - d[kD]))};
     } else {
         red = combine_splits(ws, sink[head], part, col);
     }
     float number = red.x;
-    if (col >= head_width - kRotary) {
-        const auto* trig = in.rotary + (as<i64t>(row) * kRotary);
+    if (col >= kD - kRotary) {
+        const auto* trig = in.rot + (as<i64t>(row) * kRotary);
         const i32t pair = (col - (head_width - kRotary)) / 2;
         const float other = __shfl_xor_sync(kFull, number, 1);
         const float s = lane % 2 == 0 ? trig[(kRotary / 2) + pair] : -trig[(kRotary / 2) + pair];
@@ -416,11 +373,11 @@ __global__ void rotary_rows_kernel(const i32t* pos, const float* freq, float* ou
     constexpr i32t pairs = kRotary / 2;
     const i64t i = (as<i64t>(blockIdx.x) * kThreads) + threadIdx.x;
     const i64t row = i / pairs;
-    if (row < rows) {
-        const i32t p = as<i32t>(i % pairs);
-        auto* c = out + (row * kRotary) + p;
-        sincosf(as<float>(pos == nullptr ? row : pos[row]) * freq[p], c + pairs, c);
-    }
+    if (row >= rows)
+        return;
+    const i32t p = as<i32t>(i % pairs);
+    auto* c = out + (row * kRotary) + p;
+    sincosf(as<float>(pos == nullptr ? row : pos[row]) * freq[p], c + pairs, c);
 }
 template <bool Mixed>
 cudaError_t run_packed(PackedInputs in, const float* sink, SparseAttentionOutput out,
@@ -442,8 +399,7 @@ __device__ uintptr_t resolve_swa(CacheView c, QuerySpan s, int off) {
     const i64t phys = chunk ? s.swa_chunk_base + pos - s.swa_chunk_first
                             : s.swa_ring_base + (pos % s.swa_ring_rows);
     const auto* src = chunk ? c.swa_chunk : c.swa_ring;
-    return phys >= 0 && src != nullptr ? reinterpret_cast<uintptr_t>(src + (phys * swa_row_bytes))
-                                       : 0;
+    return phys >= 0 && src != nullptr ? rc<uintptr_t>(src + (phys * swa_row_bytes)) : 0;
 }
 __device__ uintptr_t resolve_global(CacheView c, int pages, QuerySpan s, int idx) {
     if (idx < 0 || idx >= s.global_visible)
@@ -451,38 +407,9 @@ __device__ uintptr_t resolve_global(CacheView c, int pages, QuerySpan s, int idx
     const int p = c.pages[s.page_offset + (idx / c.page_rows)];
     if (p < 0 || p >= pages)
         return 0;
-    return reinterpret_cast<uintptr_t>(
-               c.global +
-               (((as<i64t>(p) * c.page_rows) + (idx % c.page_rows)) * global_row_bytes)) |
+    return rc<uintptr_t>(c.global +
+                         (((as<i64t>(p) * c.page_rows) + (idx % c.page_rows)) * global_row_bytes)) |
            uintptr_t{1};
-}
-__device__ uint4 load_record(const u8* rec, bool global, int g) {
-    if (rec == nullptr)
-        return {};
-    if (global) {
-        const auto bits = reinterpret_cast<const u32*>(rec)[g];
-        u32 sc{};
-        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;"
-            : "=r"(sc)
-            : "h"(as<u16>(rec[(head_width / 2) + (g / 2)] * 257U)));
-        const auto u4 = [sc](u32 d) {
-            const auto b = __nv_cvt_fp4x2_to_bf162raw(as<u8>(d), __NV_E2M1);
-            u32 o{};
-            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(o) : "r"(u32{b.x} | (u32{b.y} << 16)), "r"(sc));
-            return o;
-        };
-        return {u4(bits), u4(bits >> 8U), u4(bits >> 16U), u4(bits >> 24U)};
-    }
-    const auto bits = reinterpret_cast<const u64*>(rec)[g];
-    const auto sc = as<u16>(rec[head_width + (g / 4)] * 257U);
-    const auto u8x = [sc](u64 d) {
-        u32 o{};
-        asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0, %1, %2;"
-            : "=r"(o)
-            : "h"(as<u16>(d)), "h"(sc));
-        return o;
-    };
-    return {u8x(bits), u8x(bits >> 16U), u8x(bits >> 32U), u8x(bits >> 48U)};
 }
 size_t padded_rows(i32t rows) noexcept {
     return ((as<size_t>(rows) + 3) / 4) * 4;
@@ -565,11 +492,11 @@ __global__ void gather_compact_prefill(const ull* addrs, uint4* kv, int slots) {
          row += as<i32t>(gridDim.x) * kRpb)
         if (const auto r = as<uintptr_t>(addrs[row]); r != 0)
             kv[(row * kGroups) + g] =
-                load_record(reinterpret_cast<const u8*>(r & ~uintptr_t{1}), (r & 1) != 0, g);
+                load_record(rc<const u8*>(r & ~uintptr_t{1}), (r & 1U) != 0U, g);
 }
 __global__ void gather_prefill(PrefillCache c, uint4* out, i32t rows) {
     const auto t = as<i32t>(threadIdx.x);
-    const int row = (as<i32t>(blockIdx.x) * kRpb) + (t / kGroups);
+    const auto row = (as<i32t>(blockIdx.x) * kRpb) + (t / kGroups);
     if (row >= rows)
         return;
     auto win = c.first;
@@ -577,7 +504,7 @@ __global__ void gather_prefill(PrefillCache c, uint4* out, i32t rows) {
     const auto r = row < c.global_rows ? resolve_global(c.source, c.physical_pages, win, row)
                                        : resolve_swa(c.source, win, row - c.global_rows);
     out[(row * kGroups) + (t % kGroups)] =
-        load_record(reinterpret_cast<const u8*>(r & ~uintptr_t{1}), (r & 1) != 0, t % kGroups);
+        load_record(rc<const u8*>(r & ~uintptr_t{1}), (r & 1) != 0, t % kGroups);
 }
 i32t compact_slots(i32t rows, i32t top_k) noexcept {
     return as<i32t>(std::bit_ceil(as<unsigned>(((rows * (top_k + kSwa) * 5) + 3) / 4)));
@@ -585,95 +512,344 @@ i32t compact_slots(i32t rows, i32t top_k) noexcept {
 bool retained_ok(i32t r) noexcept {
     return r > 0 && r <= 384;
 }
+__device__ i32t lane_first_swa(const QuerySpan* spans, i32t fr, i64t rbase) {
+    while (fr > 0 && spans[fr - 1].attention_phase == attention_decode &&
+           spans[fr - 1].swa_ring_base == rbase)
+        --fr;
+    return spans[fr].swa_first;
+}
+__device__ bool is_lane_head(const QuerySpan* spans, i32t idx, i64t rbase) {
+    return spans[idx].attention_phase == attention_decode && spans[idx].swa_ring_base == rbase &&
+           (idx == 0 || spans[idx - 1].attention_phase != attention_decode ||
+            spans[idx - 1].swa_ring_base != rbase);
+}
+__device__ i32t lane_last_end(const QuerySpan* spans, i32t rows, i32t lr, i64t rbase) {
+    while (lr + 1 < rows && spans[lr + 1].attention_phase == attention_decode &&
+           spans[lr + 1].swa_ring_base == rbase)
+        ++lr;
+    return spans[lr].swa_end;
+}
+struct RowSlot {
+    i32t row;
+    i32t k;
+};
+__device__ __forceinline__ i32t resolve_glob_id(const RetainedBatch& b, QuerySpan sp, RowSlot rs) {
+    const auto& c = b.plan.cache;
+    const u32 sh = c.page_rows == 256 ? 8U : 7U;
+    const u32 pm = as<u32>(c.page_rows - 1);
+    const i32t idx = __ldg(b.selected + (as<i64t>(rs.row) * b.plan.top_k) + rs.k);
+    if (idx < 0 || idx >= sp.global_visible)
+        return -1;
+    const i32t pg = __ldg(c.pages + sp.page_offset + as<i32t>(as<u32>(idx) >> sh));
+    if (pg < 0 || pg >= b.physical_pages)
+        return -1;
+    return as<i32t>((as<u32>(pg) << sh) + (as<u32>(idx) & pm));
+}
 __device__ void prep_ret_row(const RetainedBatch& b, RetScratch s, i32t blk) {
     const auto t = as<i32t>(threadIdx.x);
     const auto sp = b.spans[blk];
-    const auto& c = b.plan.cache;
     const bool act = sp.attention_phase == attention_decode;
+    __shared__ i32t s_f0;
+    if (t == 0)
+        s_f0 = act ? lane_first_swa(b.spans, blk, sp.swa_ring_base) : 0;
     if (b.plan.top_k != 0)
-        for (i32t k = t; k < max_index_topk; k += 256) {
-            const auto id = (as<i64t>(blk) * max_index_topk) + k;
-            i32t g = -1;
-            if (act && k < b.plan.top_k)
-                if (const i32t idx = b.selected[(as<i64t>(blk) * b.plan.top_k) + k];
-                    idx >= 0 && idx < sp.global_visible)
-                    if (const i32t p = c.pages[sp.page_offset + (idx / c.page_rows)];
-                        p >= 0 && p < b.physical_pages)
-                        g = (p * c.page_rows) + (idx % c.page_rows);
-            s.glob_ids[id] = g;
-        }
-    if (t >= kSwa)
+        for (i32t k = t; k < max_index_topk; k += 256)
+            s.glob_ids[(as<i64t>(blk) * max_index_topk) + k] =
+                act && k < b.plan.top_k ? resolve_glob_id(b, sp, {blk, k}) : -1;
+    if (__syncthreads(); t >= kSwa)
         return;
-    i32t w = -1;
-    if (act) {
-        const i32t lane = as<i32t>(sp.swa_ring_base / kSwa);
-        i32t first_row = blk;
-        while (first_row > 0 && b.spans[first_row - 1].attention_phase == attention_decode &&
-               b.spans[first_row - 1].swa_ring_base == sp.swa_ring_base)
-            --first_row;
-        const i32t pos = sp.swa_first + t;
-        const i32t slot = pos - b.spans[first_row].swa_first;
-        if (lane >= 0 && lane < kMaxRetLanes && pos < sp.swa_end && slot >= 0 && slot < kLaneRecs)
-            w = (lane * kLaneRecs) + slot;
-    }
-    s.win_ids[(as<i64t>(blk) * kSwa) + t] = w;
+    const i32t lane = as<i32t>(sp.swa_ring_base / kSwa);
+    const i32t pos = sp.swa_first + t;
+    const i32t slot = pos - s_f0;
+    const bool ok = act && lane >= 0 && lane < kMaxRetLanes && pos < sp.swa_end && slot >= 0;
+    s.win_ids[(as<i64t>(blk) * kSwa) + t] = ok && slot < kLaneRecs ? (lane * kLaneRecs) + slot : -1;
 }
-__global__ void prepare_retained(RetainedBatch b, RetScratch s) {
-    const auto blk = as<i32t>(blockIdx.x);
+struct GrpSwaCtx {
+    u32 act_m;
+    i32t r0;
+    i32t g0;
+    bool same_lane;
+    i32t t;
+};
+template <i32t G>
+__device__ u32 prep_grp_swa_same(const RetainedBatch& b, i32t* wout, const QuerySpan* sp,
+                                 GrpSwaCtx ctx) {
+    __shared__ i32t sf0;
+    if (ctx.t == 0)
+        sf0 = lane_first_swa(b.spans, ctx.r0 + ctx.g0, sp[ctx.g0].swa_ring_base);
+    __syncthreads();
+    const i32t lf0 = sf0;
+    const i32t lane = as<i32t>(sp[ctx.g0].swa_ring_base / kSwa);
+    i32t mn = INT32_MAX;
+    i32t mx = INT32_MIN;
+#pragma unroll
+    for (u32 g = 0U; g < as<u32>(G); ++g)
+        if ((ctx.act_m & (1U << g)) != 0U)
+            mn = min(mn, sp[g].swa_first), mx = max(mx, sp[g].swa_end);
+    const i32t nw = max(0, min(kLaneRecs, mx - mn));
+    const u32 nwb = as<u32>((nw + 63) / 64);
+    for (i32t k = ctx.t; k < as<i32t>(nwb * 64U); k += 256) {
+        i32t v = -1;
+        if (k < nw) {
+            const i32t pos = mn + k;
+            const i32t slot = pos - lf0;
+            u32 m = 0;
+#pragma unroll
+            for (u32 g = 0U; g < as<u32>(G); ++g)
+                if ((ctx.act_m & (1U << g)) != 0U && pos >= sp[g].swa_first && pos < sp[g].swa_end)
+                    m |= (1U << g);
+            if (m != 0U && lane >= 0 && lane < kMaxRetLanes && slot >= 0 && slot < kLaneRecs)
+                v = as<i32t>(as<u32>((lane * kLaneRecs) + slot) | (m << 28U));
+        }
+        wout[k] = v;
+    }
+    return nwb;
+}
+template <i32t G>
+__device__ u32 prep_grp_swa(const RetainedBatch& b, i32t* wout, const QuerySpan* sp,
+                            GrpSwaCtx ctx) {
+    if (ctx.same_lane)
+        return prep_grp_swa_same<G>(b, wout, sp, ctx);
+    __shared__ i32t sf0[G];
+    if (ctx.t < G)
+        sf0[ctx.t] = (ctx.act_m & (1U << as<u32>(ctx.t))) != 0U
+                         ? lane_first_swa(b.spans, ctx.r0 + ctx.t, sp[ctx.t].swa_ring_base)
+                         : 0;
+    if (__syncthreads(); ctx.t < kSwa) {
+#pragma unroll
+        for (u32 g = 0U; g < as<u32>(G); ++g) {
+            const i32t ln = as<i32t>(sp[g].swa_ring_base / kSwa);
+            const i32t ps = sp[g].swa_first + ctx.t;
+            const i32t sl = ps - sf0[g];
+            wout[(as<i32t>(g) * kSwa) + ctx.t] =
+                (ctx.act_m & (1U << g)) != 0U && ln >= 0 && ln < kMaxRetLanes &&
+                        ps < sp[g].swa_end && sl >= 0 && sl < kLaneRecs
+                    ? as<i32t>(as<u32>((ln * kLaneRecs) + sl) | (1U << (28U + g)))
+                    : -1;
+        }
+    }
+    return as<u32>(G * 2);
+}
+__device__ __forceinline__ i32t lb512(const u32* a, u32 v) {
+    u32 i = 0U;
+#pragma unroll
+    for (u32 s = 256U; s > 0U; s >>= 1U)
+        if (a[i + s] < v)
+            i += s;
+    return as<i32t>(i) + as<i32t>(a[i] < v);
+}
+__device__ __forceinline__ bool has_at(const u32* a, u32 v, i32t r) {
+    const i32t lo = lb512(a, v);
+    return lo + r < 512 && a[lo + r] == v;
+}
+__device__ __noinline__ void bitonic512(u32* a, u32 ut) {
+#pragma unroll 1
+    for (u32 k = 2U; k <= 512U; k <<= 1U) {
+#pragma unroll 1
+        for (u32 j = k >> 1U; j > 0U; j >>= 1U) {
+            const u32 lo = ut & (j - 1U);
+            const u32 i = ((ut - lo) << 1U) | lo;
+            const u32 p = i ^ j;
+            const u32 x = a[i];
+            const u32 y = a[p];
+            if ((x > y) == ((i & k) == 0U))
+                a[i] = y, a[p] = x;
+            __syncthreads();
+        }
+    }
+}
+struct GrpGlobCtx {
+    u32 act_m;
+    i32t r0;
+    u32 ut;
+};
+template <i32t G>
+__device__ void load_sort_glob(const RetainedBatch& b, const QuerySpan* sp, u32 (&sid)[G][512],
+                               GrpGlobCtx ctx) {
+    const auto t = as<i32t>(ctx.ut);
+#pragma unroll
+    for (u32 g = 0U; g < as<u32>(G); ++g)
+        for (i32t k = t; k < 512; k += 256) {
+            const i32t gid = (ctx.act_m & (1U << g)) != 0U && k < b.plan.top_k
+                                 ? resolve_glob_id(b, sp[g], {ctx.r0 + as<i32t>(g), k})
+                                 : -1;
+            sid[g][k] = gid >= 0 ? as<u32>(gid) : 0xFFFFFFFFU;
+        }
+    __syncthreads();
+#pragma unroll
+    for (i32t g = 0; g < G; ++g) {
+        bool ok = true;
+        for (i32t k = t; k < 511; k += 256)
+            if (sid[g][k] > sid[g][k + 1])
+                ok = false;
+        if (!__syncthreads_and(as<int>(ok)))
+            bitonic512(sid[g], ctx.ut);
+    }
+}
+struct ExtraPos {
+    u32 g;
+    u32 k;
+};
+template <i32t G>
+__device__ __forceinline__ u32 check_extra_glob(const u32 (&sid)[G][512], ExtraPos ep) {
+    const u32 v = sid[ep.g][ep.k];
+    if (v == 0xFFFFFFFFU)
+        return 0U;
+    i32t r = 0;
+    while (as<i32t>(ep.k) - r > 0 && sid[ep.g][as<i32t>(ep.k) - r - 1] == v)
+        ++r;
+    if (has_at(sid[0], v, r))
+        return 0U;
+    if constexpr (G > 2)
+        if (ep.g == 2U && has_at(sid[1], v, r))
+            return 0U;
+    u32 msk = 1U << ep.g;
+    if constexpr (G > 2)
+        if (ep.g == 1U && has_at(sid[2], v, r))
+            msk |= 4U;
+    return v | (msk << 28U);
+}
+template <i32t G>
+__device__ u32 merge_extra_glob(u32 (&sid)[G][512], i32t* gout, u32& scnt, u32 ut) {
+    if (ut >= 256U)
+        return 0U;
+    const u32 lane = ut & 31U;
+#pragma unroll
+    for (u32 g = 1U; g < as<u32>(G); ++g)
+        for (u32 base = 0U; base < 512U; base += 256U) {
+            const u32 ov = check_extra_glob<G>(sid, {g, base + ut});
+            const u32 bm = __ballot_sync(kFull, as<int>(ov != 0U));
+            const u32 wc = __popc(bm);
+            u32 wo = 0U;
+            if (lane == 0U && wc != 0U)
+                wo = atomicAdd(&scnt, wc);
+            wo = __shfl_sync(kFull, wo, 0);
+            if (ov != 0U)
+                gout[wo + __popc(bm & ((1U << lane) - 1U))] = as<i32t>(ov);
+        }
+    __syncthreads();
+    const u32 tot = scnt;
+    const u32 ngb = (tot + 63U) / 64U;
+    for (u32 k = tot + ut; k < ngb * 64U; k += 256U)
+        gout[k] = -1;
+    return ngb;
+}
+template <i32t G>
+__device__ u32 prep_grp_glob(const RetainedBatch& b, i32t* gout, const QuerySpan* sp,
+                             GrpGlobCtx ctx) {
+    if (b.plan.top_k == 0)
+        return 0U;
+    __shared__ u32 sid[G][512];
+    __shared__ u32 scnt;
+    load_sort_glob<G>(b, sp, sid, ctx);
+    const i32t c0 = lb512(sid[0], 0xFFFFFFFFU);
+    for (i32t k = as<i32t>(ctx.ut); k < c0; k += 256) {
+        const u32 v = sid[0][k];
+        i32t r = 0;
+        while (k - r > 0 && sid[0][k - r - 1] == v)
+            ++r;
+        u32 msk = 1U | (has_at(sid[1], v, r) ? 2U : 0U);
+        if constexpr (G > 2)
+            msk |= has_at(sid[2], v, r) ? 4U : 0U;
+        gout[k] = as<i32t>(v | (msk << 28U));
+    }
+    if (ctx.ut == 0U)
+        scnt = as<u32>(c0);
+    __syncthreads();
+    return merge_extra_glob<G>(sid, gout, scnt, ctx.ut);
+}
+template <i32t G> __device__ void prep_ret_grp(const RetainedBatch& b, RetScratch s, i32t gid) {
     const auto t = as<i32t>(threadIdx.x);
-    const auto rows = b.plan.rows;
-    if (blk < rows) {
-        prep_ret_row(b, s, blk);
+    const i32t rows = b.plan.rows;
+    const i32t r0 = gid * G;
+    i32t* wout = s.win_ids + (as<i64t>(gid) * G * kSwa);
+    i32t* gout = s.glob_ids + (as<i64t>(gid) * G * max_index_topk);
+    __shared__ QuerySpan sp[G];
+    __shared__ u32 smeta[3];
+    if (t < G && r0 + t < rows)
+        sp[t] = b.spans[r0 + t];
+    if (__syncthreads(); t == 0) {
+        u32 am = 0U;
+        i32t g0 = -1;
+        i32t sl = 1;
+        for (u32 g = 0U; g < as<u32>(G); ++g)
+            if (r0 + as<i32t>(g) < rows && sp[g].attention_phase == attention_decode) {
+                if (g0 < 0)
+                    g0 = as<i32t>(g);
+                else if (sp[g].swa_ring_base != sp[g0].swa_ring_base)
+                    sl = 0;
+                am |= (1U << g);
+            }
+        smeta[0] = am, smeta[1] = as<u32>(g0), smeta[2] = as<u32>(sl);
+    }
+    if (__syncthreads(); smeta[0] == 0U) {
+        if (t == 0)
+            wout[0] = 0x3FFF;
         return;
     }
-    const i32t wb = blk - rows;
+    const u32 nwb =
+        prep_grp_swa<G>(b, wout, sp, {smeta[0], r0, as<i32t>(smeta[1]), smeta[2] != 0U, t});
+    const u32 ngb = prep_grp_glob<G>(b, gout, sp, {smeta[0], r0, threadIdx.x});
+    if (__syncthreads(); t == 0) {
+        const i32t r0w = nwb > 0U ? wout[0] : -1;
+        const u32 w0 = r0w < 0 ? 0x3FFFU : (as<u32>(r0w) & 0x3FFFU);
+        const u32 m0 = r0w < 0 ? 0U : (as<u32>(r0w) >> 28U);
+        wout[0] = as<i32t>(w0 | (nwb << 16U) | (ngb << 20U) | (m0 << 28U));
+    }
+}
+__device__ void prep_ret_win(RetainedBatch b, RetScratch s, i32t wb) {
+    const auto t = as<i32t>(threadIdx.x);
+    const i32t rows = b.plan.rows;
     const i32t lane = wb / kWinBlks;
     const i64t rbase = as<i64t>(lane) * kSwa;
-    __shared__ i32t first_row;
-    if (t == 0)
-        first_row = -1;
-    __syncthreads();
-    for (i32t idx = t; idx < rows; idx += 256) {
-        const auto s0 = b.spans[idx];
-        if (s0.attention_phase == attention_decode && s0.swa_ring_base == rbase &&
-            (idx == 0 || b.spans[idx - 1].attention_phase != attention_decode ||
-             b.spans[idx - 1].swa_ring_base != rbase))
-            first_row = idx;
+    __shared__ i32t fl[2];
+    if (t == 0) {
+        const i32t g = lane * 6;
+        const bool hit = g < rows && is_lane_head(b.spans, g, rbase);
+        fl[0] = hit ? g : -1, fl[1] = hit ? lane_last_end(b.spans, rows, g, rbase) : -1;
     }
-    __syncthreads();
+    if (__syncthreads(); fl[0] < 0) {
+        for (i32t i = t; i < rows; i += 256)
+            if (is_lane_head(b.spans, i, rbase))
+                fl[0] = i;
+        if (__syncthreads(); fl[0] >= 0 && t == 0)
+            fl[1] = lane_last_end(b.spans, rows, fl[0], rbase);
+        __syncthreads();
+    }
     constexpr i32t vpr = swa_row_bytes / sizeof(uint4);
-    if (first_row < 0 || t >= vpr * kWinTile)
+    constexpr i32t kR = 7;
+    if (fl[0] < 0 || t >= kR * vpr)
         return;
-    i32t last_row = first_row;
-    while (last_row + 1 < rows && b.spans[last_row + 1].attention_phase == attention_decode &&
-           b.spans[last_row + 1].swa_ring_base == rbase)
-        ++last_row;
-    const auto first = b.spans[first_row];
-    const i32t slot = ((wb % kWinBlks) * kWinTile) + (t / vpr);
-    const i32t pos = first.swa_first + slot;
-    if (pos >= b.spans[last_row].swa_end)
+    const auto first = b.spans[fl[0]];
+    const i32t slot0 = (wb % kWinBlks) * kWinTile;
+    const i32t r0 = t / vpr;
+    const i32t col = t % vpr;
+    const i32t nrec = min(kWinTile, fl[1] - (first.swa_first + slot0));
+    const u32 rr = as<u32>(first.swa_ring_rows);
+    const bool p2 = (rr & (rr - 1U)) == 0U;
+    for (i32t r = r0; r < nrec; r += kR) {
+        const i32t slot = slot0 + r;
+        const i32t pos = first.swa_first + slot;
+        const bool ring = pos < first.swa_chunk_first;
+        const u8* src = ring ? b.plan.cache.swa_ring : b.plan.cache.swa_chunk;
+        const i64t rpos = p2 ? as<i64t>(as<u32>(pos) & (rr - 1U)) : (pos % first.swa_ring_rows);
+        const i64t rec =
+            ring ? first.swa_ring_base + rpos : first.swa_chunk_base + pos - first.swa_chunk_first;
+        rc<uint4*>(s.win_rec)[(((as<i64t>(lane) * kLaneRecs) + slot) * vpr) + col] =
+            __ldg(&rc<const uint4*>(src)[(rec * vpr) + col]);
+    }
+}
+template <i32t G> __global__ void prepare_retained(RetainedBatch b, RetScratch s, i32t nmeta) {
+    const auto blk = as<i32t>(blockIdx.x);
+    if (blk < nmeta) {
+        if constexpr (G == 1)
+            prep_ret_row(b, s, blk);
+        else
+            prep_ret_grp<G>(b, s, blk);
         return;
-    const bool ring = pos < first.swa_chunk_first;
-    const u8* src = ring ? b.plan.cache.swa_ring : b.plan.cache.swa_chunk;
-    const i64t rec = ring ? first.swa_ring_base + (pos % first.swa_ring_rows)
-                          : first.swa_chunk_base + pos - first.swa_chunk_first;
-    const i64t dst = (as<i64t>(lane) * kLaneRecs) + slot;
-    reinterpret_cast<uint4*>(s.win_rec)[(dst * vpr) + (t % vpr)] =
-        reinterpret_cast<const uint4*>(src)[(rec * vpr) + (t % vpr)];
+    }
+    prep_ret_win(b, s, blk - nmeta);
 }
-}
-cudaError_t sparse_attention(const void* q, const float* sk, const QuerySpan* sp, CacheView c,
-                             const int32_t* sel, void* out, int32_t n, int32_t h, int32_t k,
-                             float sc, cudaStream_t s) {
-    if (n == 0)
-        return cudaSuccess;
-    if (n < 0 || (h != kHeads && h != kTile) || k != 0 || sel != nullptr || !(sc > 0.0F) ||
-        q == nullptr || sk == nullptr || sp == nullptr || out == nullptr || c.swa_ring == nullptr ||
-        c.swa_chunk == nullptr)
-        return cudaErrorInvalidValue;
-    draft_window_kernel<<<dim3(n, h / kTile), kThreads, 0, s>>>(
-        static_cast<const bf16*>(q), sk, sp, c, static_cast<bf16*>(out), DraftAttnSpec{h, sc});
-    return cudaGetLastError();
 }
 size_t sparse_attention_workspace(int32_t n, int32_t k) {
     return n > 0 && k >= 0 && k <= max_index_topk
@@ -688,7 +864,7 @@ cudaError_t sparse_attention_mxfp8(const void* q, const float* sk, const QuerySp
     const auto& c = p.cache;
     if (p.heads == 0)
         p.heads = kHeads;
-    if ((p.heads != kHeads && p.heads != kTile) ||
+    if ((p.heads != kHeads && p.heads != 32 && p.heads != kTile) ||
         sparse_attention_workspace(p.rows, p.top_k) == 0 || !(p.scale > 0.0F) || q == nullptr ||
         sk == nullptr || sp == nullptr || rot == nullptr || out.values == nullptr ||
         out.scales == nullptr || ws == nullptr ||
@@ -708,8 +884,8 @@ cudaError_t attention_rotary_rows(const int32_t* pos, const float* freq, float* 
         return cudaSuccess;
     if (n < 0 || freq == nullptr || rot == nullptr)
         return cudaErrorInvalidValue;
-    constexpr i32t rpb = kThreads / (kRotary / 2);
-    rotary_rows_kernel<<<((n - 1) / rpb) + 1, kThreads, 0, s>>>(pos, freq, rot, n);
+    rotary_rows_kernel<<<((n - 1) / (kThreads / (kRotary / 2))) + 1, kThreads, 0, s>>>(pos, freq,
+                                                                                       rot, n);
     return cudaGetLastError();
 }
 int32_t fused_sparse_prefill_shared_kv_limit() {
@@ -750,12 +926,10 @@ cudaError_t compact_sparse_prefill(PrefillBatch b, PrefillCache c, void* ws, cud
         return cudaErrorInvalidValue;
     const auto sc = scratch_at(ws, b.rows);
     const auto slots = compact_slots(b.rows, b.top_k);
-    auto* addrs =
-        reinterpret_cast<ull*>(static_cast<u8*>(ws) + fast_sparse_prefill_workspace(b.rows));
+    auto* addrs = rc<ull*>(static_cast<u8*>(ws) + fast_sparse_prefill_workspace(b.rows));
     auto st = cudaMemsetAsync(addrs, 0, slots * sizeof(*addrs), s);
     if (st == cudaSuccess)
-        prepare_compact_prefill<<<b.rows, kThreads, 0, s>>>(b, c, sc, addrs,
-                                                            as<unsigned>(slots - 1)),
+        prepare_compact_prefill<<<b.rows, kThreads, 0, s>>>(b, c, sc, addrs, as<u32>(slots - 1)),
             st = cudaGetLastError();
     if (st == cudaSuccess)
         gather_compact_prefill<<<std::max(1, slots / 128), kThreads, 0, s>>>(
@@ -774,16 +948,31 @@ uint64_t retained_sparse_workspace(int32_t n) {
 cudaError_t retained_sparse_attention(RetainedBatch b, cudaStream_t s) {
     const auto n = b.plan.rows;
     const auto& c = b.plan.cache;
-    const bool has_glob = b.plan.top_k != 0;
+    const bool hg = b.plan.top_k != 0;
     if (b.plan.top_k < 0 || b.plan.top_k > max_index_topk || !retained_ok(n) ||
-        (has_glob && (b.physical_pages <= 0 || (c.page_rows != 128 && c.page_rows != 256) ||
-                      b.physical_pages > INT32_MAX / c.page_rows)))
+        (hg && (b.physical_pages <= 0 || (c.page_rows != 128 && c.page_rows != 256) ||
+                b.physical_pages > INT32_MAX / c.page_rows)))
         return cudaErrorInvalidValue;
     auto* base = static_cast<u8*>(b.workspace);
-    auto* wids =
-        reinterpret_cast<i32t*>(base + (as<size_t>(kMaxRetLanes) * kLaneRecs * swa_row_bytes));
+    auto* wids = rc<i32t*>(base + (as<size_t>(kMaxRetLanes) * kLaneRecs * swa_row_bytes));
     const RetScratch sc{base, wids, wids + (as<size_t>(n) * kSwa)};
-    prepare_retained<<<n + (kMaxRetLanes * kWinBlks), 256, 0, s>>>(b, sc);
+    const i32t h = b.plan.heads == 0 ? kHeads : b.plan.heads;
+    const bool pk = !hg || (as<i64t>(b.physical_pages) * c.page_rows < (1LL << 28));
+    i32t g = 1;
+    if (pk && n > 48) {
+        if (h == 32)
+            g = 2;
+        else if (h == 16)
+            g = 3;
+    }
+    const i32t nm = g == 1 ? n : ((n + g - 1) / g);
+    const i32t nb = nm + (kMaxRetLanes * kWinBlks);
+    if (g == 2)
+        prepare_retained<2><<<nb, 256, 0, s>>>(b, sc, nm);
+    else if (g == 3)
+        prepare_retained<3><<<nb, 256, 0, s>>>(b, sc, nm);
+    else
+        prepare_retained<1><<<nb, 256, 0, s>>>(b, sc, nm);
     const auto st = cudaPeekAtLastError();
     return st != cudaSuccess ? st
                              : launch_retained_mla({

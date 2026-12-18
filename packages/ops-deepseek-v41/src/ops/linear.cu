@@ -1,3 +1,4 @@
+#include "sglang/ops_deepseek_v41/detail/internal.h"
 #include "sglang/ops_deepseek_v41/detail/ops.h"
 #include <cooperative_groups.h>
 #include <cuda.h>
@@ -618,6 +619,7 @@ __global__ void bf16_skinny_linear_kernel(const bf16* in, Matrix w, void* out, i
     if (lane == 0)
         store_scalar(out, (as<i64t>(row) * w.rows) + col, out_t, acc);
 }
+int sm100_count();
 cudaError_t launch_linear(const void* in, Matrix w, void* out, i32t n, Scalar in_t, i32t grps,
                           Scalar out_t, cudaStream_t s) {
     if (n == 0)
@@ -630,6 +632,9 @@ cudaError_t launch_linear(const void* in, Matrix w, void* out, i32t n, Scalar in
     const i32t cols = w.rows / grps;
     if (grps == 1 && w.format == WeightFormat::bf16 && w.rows <= 64 && w.cols % 8 == 0 &&
         uptr(in) % 16 == 0 && uptr(w.data) % 16 == 0) {
+        if (n >= 128 && w.cols >= 512 && w.cols % 64 == 0 &&
+            (out_t == Scalar::bf16 || out_t == Scalar::fp32) && sm100_count() != 0)
+            return detail::launch_bf16_skinny_mma(in, w, out, n, out_t, s);
         bf16_skinny_linear_kernel<<<dim3(n, ((w.rows - 1) / 8) + 1), 256, 0, s>>>(
             static_cast<const bf16*>(in), w, out, n, out_t);
         return cudaGetLastError();
@@ -852,7 +857,7 @@ cudaError_t launch_mxfp8_impl(const u8* in, const u8* in_sc, Matrix w, u8* out, 
         return cudaErrorInvalidValue;
     const Operands op{in, in_sc, out, out_sc, static_cast<bf16*>(bf16_out)};
     if (n <= 32 && grps == 1 && op.bf16_out != nullptr && w.rows == 5120 &&
-        (w.cols == 8192 || w.cols == 2048))
+        (w.cols == 8192 || w.cols == 4096 || w.cols == 2048))
         return launch_decode_wo(op, w, n, s);
     const int ct = ((w.rows - 1) / kPCols) + 1;
     const int rt = ((n - 1) / 32) + 1;
@@ -862,8 +867,8 @@ cudaError_t launch_mxfp8_impl(const u8* in, const u8* in_sc, Matrix w, u8* out, 
         return launch_tile<32, false, 1, kBf16Stages>(op, w, n, grps, s);
     if (n >= 512 && n <= 1024)
         return launch_tile<kPreRows>(op, w, n, grps, s);
-    if (n <= 16 && (grps == 8 || grps == 2) && w.rows == grps * 1024 && w.cols == 4096 &&
-        op.bf16_out == nullptr)
+    if (n <= 16 && (grps == 8 || grps == 4 || grps == 2) && w.rows == grps * 1024 &&
+        w.cols == 4096 && op.bf16_out == nullptr)
         return n <= 8 ? launch_tile<8, true>(op, w, n, grps, s)
                       : launch_tile<16, true>(op, w, n, grps, s);
     if (n <= 8)
@@ -920,7 +925,7 @@ cudaError_t linear_prefill_mxfp8(const void* in, Matrix w, void* out, int32_t n,
         return launch_linear(in, w, out, n, Scalar::bf16, grps, Scalar::bf16, s);
     const Operands op{pk, sc, nullptr, nullptr, static_cast<bf16*>(out)};
     const PrefillIn src{static_cast<const bf16*>(in), pk, sc};
-    if (grps == 1 && w.rows == 5120 && (w.cols == 8192 || w.cols == 2048)) {
+    if (grps == 1 && w.rows == 5120 && (w.cols == 8192 || w.cols == 4096 || w.cols == 2048)) {
         if (n <= 8)
             return launch_tile<8, false, 2>(op, w, n, grps, s, src);
         if (n <= 16)

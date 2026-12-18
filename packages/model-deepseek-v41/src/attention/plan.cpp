@@ -25,10 +25,12 @@ constexpr i32 upper_begin(const AttentionLane& l) noexcept {
 AttentionWeights load_attention(const RankWeights& rank, i32 layer) {
     const auto p = "layers." + std::to_string(layer) + ".attn.";
     const auto w = [&](const char* n) { return rank.at(p + n); };
+    const auto* fused = rank.find(p + "wkv_qa.weight");
     AttentionWeights r{
         w("wq_a.weight"),
         w("wq_b.weight"),
         w("wkv.weight"),
+        fused != nullptr ? *fused : Matrix{},
         w("wo_a.weight"),
         w("wo_b.weight"),
         {},
@@ -264,7 +266,8 @@ void plan_fused_ratio(const TargetAttention& s, FusedPrefillRun& run, int r, Fus
     else if (r == 1 && large_ok && tot <= cap.slim && bytes <= s.tile_scratch.size())
         if (const auto st = (s.tile_scratch.size() - bytes) & ~sz{255}; st >= cap.live && st != 0)
             run.scratch_offset = st, run.kv_rows[r] = tot;
-    if (run.kv_rows[r] == 0 && s.compact_prefill_ready && b.global_visible > max_index_topk + awin)
+    if (run.kv_rows[r] == 0 && s.compact_prefill_limit != 0 &&
+        b.global_visible > max_index_topk + awin)
         run.compact[r] = true;
 }
 void plan_fused_prefill(TargetAttention& s, FusedPlanCap cap) {
@@ -507,7 +510,8 @@ TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32
     : device(w.device()), page_tokens(ptoks), page_capacity(pcap),
       local_heads(query_heads / tp_size), local_groups(output_groups / tp_size),
       wide_projection({device, output_groups / tp_size}) {
-    if (slots <= 0 || ptoks <= 0 || ptoks % 2 != 0 || pcap <= 0 || (tp_size != 1 && tp_size != 4))
+    if (slots <= 0 || ptoks <= 0 || ptoks % 2 != 0 || pcap <= 0 ||
+        (tp_size != 1 && tp_size != 2 && tp_size != 4))
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
     cudaDeviceProp props{};
@@ -517,8 +521,8 @@ TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32
     for (i32 l = 0; l < target_layers; ++l)
         layers[l] = load_attention(w, l),
         wide_weights[l] = {
-            layers[l].query_a,  layers[l].query_b,  layers[l].window_kv,
-            layers[l].output_a, layers[l].output_b,
+            layers[l].query_a,  layers[l].query_b,  layers[l].window_kv,   layers[l].wkv_qa,
+            layers[l].output_a, layers[l].output_b, layers[l].index_query,
         };
     for (sz o = 0; o < owners.size(); ++o) {
         const auto ratio = cache_ratio(as<i32>(o));
@@ -585,8 +589,10 @@ void TargetAttention::reserve_workspace(i32 rows, cudaStream_t stream) {
             fast_prefill_tile_bytes = fast_sparse_prefill_workspace(pwide);
     reserve_attention_buffers(*this), reset_plan(plan);
     const auto l = packed_layout(cap);
+    const sz packed_bytes = l.pages + (lanes * pages * 4);
     plan.packed_row_cap = cap;
-    plan.packed_dev.reserve(device, l.pages + (lanes * pages * 4));
+    plan.packed_dev.reserve(device, packed_bytes);
+    staging.reserve({device, packed_bytes});
     plan.commit_dev.reserve(device, align16(wins * 4) + align16(wins * 8) + align16(lanes * 4) +
                                         align16(lanes * 8));
     upper.packed_row_cap = cap;
@@ -629,14 +635,21 @@ void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t
     }
     if (!padded_decode && banked_prefill)
         plan_sparse_prefill(plan), plan_sparse_prefill(upper);
-    reserve_attention_buffers(*this), compact_prefill_ready = false;
+    reserve_attention_buffers(*this), compact_prefill_limit = 0;
     if (!padded_decode && fused_kv.data() != nullptr) {
         const auto sl =
             plan.sparse_prefill_runs.empty() ? 0 : fused_sparse_prefill_shared_kv_limit();
         constexpr auto bb = as<sz>(fused_sparse_prefill_kv_limit) * head_width * bf16_bytes;
-        const auto cs = compact_sparse_prefill_workspace(compact_sparse_prefill_tile_limit);
-        const auto live = std::max(tile_scratch_bytes(*this), fast_sparse_prefill_workspace(atile));
-        compact_prefill_ready = fused_kv.size() >= bb && cs != 0 && cs <= tile_scratch.size();
+        const auto live = std::max(tile_scratch_bytes(*this), fast_prefill_tile_bytes);
+        if (fused_kv.size() >= bb) {
+            if (const auto cs = compact_sparse_prefill_workspace(compact_prefill_wide_tile);
+                cs != 0 && cs <= tile_scratch.size())
+                compact_prefill_limit = compact_prefill_wide_tile;
+            else if (const auto cs0 =
+                         compact_sparse_prefill_workspace(compact_sparse_prefill_tile_limit);
+                     cs0 != 0 && cs0 <= tile_scratch.size())
+                compact_prefill_limit = compact_sparse_prefill_tile_limit;
+        }
         plan_fused_prefill(*this, {live, sl, true}), plan_compact_prefill(upper, plan);
     }
     if (wide_projection.enabled(plan.rows()))

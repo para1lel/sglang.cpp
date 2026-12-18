@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=${SGLANG_HOST_ROOT:-/data1/shared/dongwu.chen}
-proxy=http://127.0.0.1:7890
+proxy=http://127.0.0.1:12233
 epp=llm-d-epp-1.1.0-loopback-trailers
 epp_sha256=df915ab1c84ba416be2bdf8ae2c8d9fe4fce6a5aa201a424f68a02e21e7dadf0
 envoy=envoy-1.40.2

@@ -907,12 +907,14 @@ void do_parse_rs(const Socket& c, const Obj& o, Sv text, const Tokenizer& tok) {
     }
     const auto& r = res.out.reasoning;
     const auto& t = res.out.text;
-    const auto rb = r.empty() ? Str("[]") : "[" + qstr(r) + "]";
+    Str rb;
+    if (blks)
+        rb = r.empty() ? Str("[]") : "[" + qstr(r) + "]";
     const auto b0 = blks && !r.empty() ? jk("type", "reasoning", "text", r) + "," : Str{};
     wjson(c, kOk,
           jk("reasoning_text", r, "text", t, "reasoning_blocks", j_if(blks, R(rb)), "text_blocks",
-             j_if(blks, R("[" + qstr(t) + "]")), "blocks",
-             j_if(blks, R("[" + b0 + jk("type", "text", "text", t) + "]"))));
+             j_if(blks, R(blks ? "[" + qstr(t) + "]" : Str{})), "blocks",
+             j_if(blks, R(blks ? "[" + b0 + jk("type", "text", "text", t) + "]" : Str{}))));
 }
 
 void do_parse(const Socket& c, Sv body, const Tokenizer& tok, bool fn) {

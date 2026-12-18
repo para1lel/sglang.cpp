@@ -1,6 +1,6 @@
-# DeepSeek-V4.1-Flash AgentX on four B200s
+# DeepSeek-V4.1-Flash AgentX on B200
 
-[Formal DEP4 result](#formal-dep4-result) · [AgentX standard](performance.md#agentx-performance-standard) · [Engram contract](engram-host-offload.md)
+[Formal results](#formal-agentx-results) · [Formal DEP4 result](#formal-dep4-result) · [AgentX standard](performance.md#agentx-performance-standard) · [Engram contract](engram-host-offload.md)
 
 ## Frozen inputs
 
@@ -17,7 +17,7 @@
 ## Runtime and coverage invariants
 
 - Match GPU UUID order, CPU placement, sampling, empty prefix pools and 1,048,576-token context. Leave `AGENTX_GPU_MEMORY_UTILIZATION` unset for automatic `0.92` sizing.
-- Native TP/DP/EP sizes are 4/1/1 (TP4), 4/1/4 (TEP4) or 1/4/4 (DEP4). See [admission limits](architecture.md#deepseek-v41-flash). Native rewinds up to 140 rows. vLLM uses Rust `consistent_hash`, DP Engram, FP8/NVFP4 KV, 32,768 batch tokens, 128 slots/rank, `FULL_AND_PIECEWISE` and 128-row rewind. Both use probabilistic drafting and block rejection without adaptive verification.
+- Native TP/DP/EP topologies are 2/1/1 (`tp2`), 2/1/2 (`tep2`), 4/1/1 (`tp4`), 4/1/4 (`tep4`), 1/4/4 (`dep4`, default `c=256`, `max_active=320`) and 1/8/8 (`dep8`, default `c=512`). See [admission limits](architecture.md#deepseek-v41-flash). Native rewinds up to 140 rows; `tp2` and `tep2` default `--dep-mixed-prefill-cap` to 4,096; optional `--dep-prefill-interval` and `--dep-prefill-flush-cap` default to 0. vLLM uses Rust `consistent_hash`, DP Engram, FP8/NVFP4 KV, 32,768 batch tokens, 128 slots/rank, `FULL_AND_PIECEWISE` and 128-row rewind. Both use probabilistic drafting and block rejection without adaptive verification.
 - Use 393 traces, seed 42, 25–75% starts, `first_turn_prefix` busting and 10 warmups/lane (1,800 s grace). Stream Chat Completions with `ignore_eos`, `stream_options.include_usage`, `X-Correlation-ID` and high-effort thinking. Require `usage.prompt_tokens_details.cached_tokens` before `[DONE]`. Formal validity requires `submission_valid=true`, 3,600 s dispatch, 30 s drain, TTFT/ITL through 3,420 s and ≤10% errors.
 
 ## Numerical acceptance
@@ -31,104 +31,86 @@ Pass independent operator checks and teacher-forced held-out top-20 logprob chec
 | FP8/FP4 GEMM | vs. original BF16 operands: `calc_diff <0.001` (FP8×FP8), `<0.01` (FP8×FP4), `<0.02` (FP4×FP4). |
 | MegaMoE SM100 | Emulated `calc_diff <1e-5` aggregate, `<1e-4` max/token, `<2e-3` vs. FP64; exact outputs and receive counts on exact-input/replay cases. |
 
-## Native DEP4 gateway
+<a id="native-dep4-gateway"></a>
+## Native DEP gateway
 
-Run `bash benchmarks/agentx/install-llmd.sh`. Verify with `bash benchmarks/agentx/install-llmd.sh --check`. The launcher requires Python, OpenSSL, Envoy `v1.40.2` and `llm-d-epp-1.1.0-loopback-trailers`. The llm-d endpoint picker (EPP) overlay patches loopback binding and completion trailers on `16d145f3078621f2ed4a7b795259be4692c58505`.
+Run `bash benchmarks/agentx/install-llmd.sh`. Verify with `bash benchmarks/agentx/install-llmd.sh --check`. The launcher requires Python, OpenSSL, Envoy `v1.40.2` and `llm-d-epp-1.1.0-loopback-trailers` (overlay on `16d145f3078621f2ed4a7b795259be4692c58505`).
 
-Reserve eight consecutive IPv4 loopback ports without IPv6 conflicts (`G=--port`, default 17384, maximum 65528).
+Reserve `DP + 4` consecutive IPv4 loopback ports without IPv6 conflicts (`G=--port`, default 17384): 8 ports for DEP4 (`G..G+7`, `G ≤ 65528`) and 12 ports for DEP8 (`G..G+11`, `G ≤ 65524`).
 
-| Port | Example | Owner |
+| Port (DEP4 / DEP8) | Example (`G=17384`) | Owner |
 | --- | --- | --- |
 | `G` | 17384 | Envoy client endpoint |
-| `G+1` through `G+4` | 17385–17388 | One `sglang-server` process and engine, DP ranks 0–3 in order |
-| `G+5` | 17389 | EPP gRPC with mutual TLS |
-| `G+6`, `G+7` | 17390, 17391 | Local plaintext EPP health and metrics, respectively |
+| `G+1..G+4` / `G+1..G+8` | 17385–17388 / 17385–17392 | One `sglang-server` process, DP ranks 0–3 or 0–7 in order |
+| `G+5` / `G+9` | 17389 / 17393 | EPP gRPC with mutual TLS (`1GiB` / `2GiB` body memory limit) |
+| `G+6, G+7` / `G+10, G+11` | 17390–17391 / 17394–17395 | Local plaintext EPP health and metrics |
 
 Reuse `X-Correlation-ID` across turns. Omit `data_parallel_rank`. EPP applies strict affinity (7,200 s idle TTL), then a 64-request concurrency filter that fails open. The highest weighted score wins.
 
-| Scorer | Weight | Preference |
+| Scorer | DEP4 / DEP8 weight | Preference |
 | --- | ---: | --- |
-| `active-request-scorer` | 1 | `1 − active/peak` across eligible ranks, or 1 when all are idle. |
-| `endpoint-attribute-scorer` | 0.03125 | The `PendingPrefillRows` score falls linearly from 1 at zero rows to 0 at 131,072. Missing or larger values score zero. |
+| `active-request-scorer` | `1` / `1` | `1 − active/peak` across eligible ranks, or 1 when all are idle. |
+| `endpoint-attribute-scorer` | `0.015625` / `0.015625` | `PendingPrefillRows` falls linearly from 1 at 0 to 0 at 131,072 (missing or larger scores 0). |
 
-Every 100 ms, EPP polls `GET /metrics/dep_prefill` on each listener. Replies include all four `sglang_cpp:dep_pending_prefill_rows` gauges. `filterByRank=true` matches `dp_rank` to `rankIndex`. Below 32 peak requests, rows break ties only. At 32 they can offset one request. Above 32 they can outweigh it.
+Every 100 ms, EPP polls `GET /metrics/dep_prefill` on each listener (`sglang_cpp:dep_pending_prefill_rows`, `filterByRank=true`). **Estimated backlog** counts queued prompts in full, credits pinned local hits during staging and installed hits when ready (including rewind), and keeps admitted rows until [wave commit](architecture.md#deepseek-v41-flash). Health, cancelled, aborted and decode jobs contribute nothing.
 
-**Estimated backlog** counts queued prompts in full. Staging credits pinned local hits. Ready requests credit installed hits. Both include rewind. Future hits can reduce actual work. Admitted rows count until [wave commit](architecture.md#deepseek-v41-flash). Health, cancelled, aborted and decode jobs contribute nothing.
-
-Envoy routes controls and metrics to rank 0 without EPP. It replaces client markers with `X-Sglang-Ext-Proc: trailers` for inference. EPP receives `FULL_DUPLEX_STREAMED` requests, response headers and [trailers](architecture.md#http-transport-and-sglang-api-invariants). Response bodies bypass EPP (`NONE`). EPP validates and removes the completion marker. The 5 s timeout covers response processing events. Requests can take longer.
-
-Wait for `gateway_ready=1` and `server_ready`. Use the gateway URL for [preflight](performance.md#short-agentx-plugin-comparisons) and [live tests](development.md#plugin-boundaries-and-verification). Preserve `gateway_logs`. Send `SIGTERM` to the launcher. Check final snapshots and child exits. File discovery skips EPP’s `--drain-timeout=1s` wait.
+Envoy routes controls and metrics to rank 0 without EPP and sets `X-Sglang-Ext-Proc: trailers` on inference. EPP receives `FULL_DUPLEX_STREAMED` requests, response headers and [trailers](architecture.md#http-transport-and-sglang-api-invariants); response bodies bypass EPP (`NONE`). Wait for `gateway_ready=1` and `server_ready`. Preserve `gateway_logs`, stop with `SIGTERM`, and check final snapshots and child exits.
 
 ## Native memory checks
 
-All topologies default to host Engram and [tiered LMCache](plugins.md#deepseek-external-kv-storage). `--engram-host-offload` accepts attached or separate values (`true|false|1|0|on|off`). Prefix Boolean-like executable names with `./`. `--no-engram-host-offload` selects HBM P2P. `--lmcache-disable` disables external KV reuse. Pass limits to `sglang-server`.
+`tp2`, `tep2`, `tp4`, `tep4` and `dep4` default to host Engram and [tiered LMCache](plugins.md#deepseek-external-kv-storage). `dep4` defaults to `~305K` KV pages/rank (`305,133` with `round_cap=16384`), `--lmcache-dram-gb 256`, `--lmcache-io-threads 8`, `max_active=320`, and `--dep-prefill-interval 0`. `dep8` defaults to HBM P2P Engram (`--no-engram-host-offload`, `321,637` KV pages/rank with `round_cap=16384`, `--lmcache-dram-gb 512`, `--lmcache-io-threads 8`, `--dep-prefill-interval 0`). Set `AGENTX_ENGRAM_HOST_OFFLOAD=1` or `--engram-host-offload` for optional Dual-NUMA host Engram (one NUMA-local host copy per socket). `--engram-host-offload` accepts `true|false|1|0|on|off`; `--lmcache-disable` disables external KV reuse.
 
-Check `GET /server_info`. Allow [32 GiB spare](development.md#plugin-boundaries-and-verification) during Engram allocation.
+Check `GET /server_info`. Allow [32 GiB spare](development.md#plugin-boundaries-and-verification) during host Engram allocation.
 
-- **Engram** requires `engram_offload.enabled=true` and `host_bytes=202758032400`. Expect the first GPU’s `numa_node` for `backing=cumem_host_numa`. Registered anonymous memory gives `mmap_thp_pinned`. Different backings give `mixed`. Node `-1` indicates unknown or inconsistent placement. Check `prefetch_overlap` and `background_ctas` (cap 24). [Measure overlap](performance.md#operator-qualification) separately.
-- **Page size** follows driver policy. `vmm_alignment_bytes` measures alignment. `huge_pages=true` requires full host `smaps` coverage. Use driver allocation and mapping records to infer page size. They do not directly expose GPU page tables.
-- **Capacity** requires DEP4 `dep_cache_pages_per_rank` ≥300,000. Expect `lmcache.enabled=true`, `ready=true` and `storage=dram_disk`. Compare `dram_capacity_bytes` and `disk_capacity_bytes` against [limits](plugins.md#deepseek-external-kv-storage) from `startup_mem_available_bytes`, `startup_shm_available_bytes` and `startup_disk_available_bytes`. `staging_capacity_bytes` repeats `dram_capacity_bytes`.
-- Verify [LMCache counters and disk control](development.md#plugin-boundaries-and-verification).
+- **Engram**: Host offload expects `engram_offload.enabled=true` and `host_bytes=202758032400` per NUMA copy (`backing=cumem_host_numa`, `mmap_thp_pinned`, or `mixed`; `background_ctas` cap 24). DEP8 default HBM P2P reports `backing=hbm`. [Measure overlap](performance.md#operator-qualification) separately.
+- **Page size and capacity**: `vmm_alignment_bytes` measures alignment; `huge_pages=true` requires full host `smaps` coverage. Expect `dep_cache_pages_per_rank` ≥300,000 on DEP4/DEP8, `lmcache.enabled=true`, `ready=true`, `storage=dram_disk`, and verified [LMCache counters and disk control](development.md#plugin-boundaries-and-verification).
 
 ## Host setup, launch, and replay
 
-Use B200s 0–3 or 4–7 on one NUMA node. The launcher sorts physical cores by lowest allowed sibling. With ≥8 cores, EPP gets the last two, Envoy the preceding two. Native and LMCache share the rest. Fewer cores or missing topology force sharing (`cpu_sharing`).
+Use same-NUMA B200s for 2- and 4-GPU runs (`0,1` for TP2/TEP2; `0,1,2,3` default for DEP4) and `0-7` across both NUMA nodes for DEP8. The launcher sorts physical cores by lowest allowed sibling. With ≥16 cores on DEP4 or DEP8, Envoy and EPP each get 4 cores (`--concurrency 4`). Native and LMCache share the rest; fewer cores trigger `cpu_sharing`. Default DEP4 CPUs are server `0-31` and client `48-79`. Default DEP8 CPUs are NUMA-symmetric: server `0-31,48-79` and client `32-47,80-95,128-143,176-191`. TP2/TEP2 default to server `0-47` and client `48-63`.
 
 ```bash
 export PATH="/data1/shared/dongwu.chen/bin:$PATH"
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-export AGENTX_SERVER_CPUS=0-47 AGENTX_CLIENT_CPUS=48-63
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 bash benchmarks/agentx/run-agentx.sh fetch-deepseek-v41
 ```
 
-Start one arm at a time. For native Release, set `install_prefix`. Require HTTP 200 from `/ready`. Check topology, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140`, `eager=false` and `batch_cuda_graphs=true` in `/server_info`.
+Start one arm at a time with Release `install_prefix`. Require HTTP 200 from `/ready` and check topology, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140`, `eager=false` and `batch_cuda_graphs=true` in `/server_info`.
 
 ```bash
-# Reference arm
-mkdir -p "$PWD/artifacts"
-server_log=$(mktemp "$PWD/artifacts/vllm-deepseek-v41-startup.XXXXXX.log")
-bash benchmarks/agentx/serve-hbm.sh vllm-deepseek-v41 > "$server_log" 2>&1
-
-# Native arm (--topology tp4 | tep4 | dep4)
+# Native arm (--topology tp2 | tep2 | tp4 | tep4 | dep4 | dep8)
 mkdir -p "$PWD/artifacts"
 server_log=$(mktemp "$PWD/artifacts/native-deepseek-v41-startup.XXXXXX.log")
 bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 17384 \
     "$install_prefix/bin/sglang-server" "$install_prefix/bin/runtime.json" \
-    --topology dep4 > "$server_log" 2>&1
+    --topology dep8 > "$server_log" 2>&1
 ```
 
-Match `server_log`, `arm` and `server_url` (`server_ready`). Use `native` on port 17384 or `vllm` on 8000. Leave `AGENTX_CONCURRENCY` unset.
-
-Keep both tiers enabled. Record external activity. For the 1,200 s diagnostic, substitute `deepseek-v41-c128-screen` and `--screen` for `deepseek-v41-c128` and `--require-valid`. Proceed only without material throughput or P90 interactivity regression. Apply the [Stage 5 acceptance criteria](engram-host-offload.md#verification-and-acceptance-gates) separately from submission validity.
+Match `server_log`, `arm`, `server_url` (`server_ready`), `--chips` (`2|4|8`) and `--concurrency`. Leave `AGENTX_CONCURRENCY` unset. For 1,200 s screens, append `-screen` and pass `--screen`.
 
 ```bash
-mkdir -p "$PWD/artifacts"
 run=$(mktemp -d "$PWD/artifacts/deepseek-v41-${arm}.XXXXXX")
-AGENTX_SERVER_LOG="$server_log" bash benchmarks/agentx/run-agentx.sh deepseek-v41-c128 \
+AGENTX_SERVER_LOG="$server_log" bash benchmarks/agentx/run-agentx.sh deepseek-v41-dep8-c512 \
     "$server_url" DeepSeek-V4.1-Flash "$run/replay" &&
-python3 benchmarks/agentx/score.py "$run/replay" --chips 4 --concurrency 128 \
+python3 benchmarks/agentx/score.py "$run/replay" --chips 8 --concurrency 512 \
     --manifest "$run/replay/dataset-manifest.json" --require-valid > "$run/score.json"
 ```
 
-## Formal DEP4 result
+## Formal AgentX results
 
-**Revision `05115c69ba8e7b3e7c43dbcfe8fe1998f9fc1a96` passed AgentX validation** (`--require-valid` exited 0, `submission_valid=true`). The run did not meet the [Stage 5 no-regression requirements](engram-host-offload.md#verification-and-acceptance-gates).
+All rows below passed full 3,600 s + 30 s drain AgentX validation (`score.py --require-valid`, `submission_valid=true`, `issues=[]`, zero LMCache errors, zero coredumps).
 
-The native gateway served 128 lanes on four NUMA0 B200s with host Engram and both LMCache tiers enabled. Dispatch lasted 3,600 s with a 30 s drain. TTFT and ITL each covered 100% of the profiling duration.
+| Topology | Rev | GPUs | Lanes | Finalized (Err) | P90 E2E (tok/s/u) | P90 TTFT (ms) | P90 ITL (ms) | Out/chip (tok/s) | In/chip (tok/s) | KV hit (Theo) | KV pg/rank | Engram |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| TP2 | `8e5c48bb` | 2 | 8 | 1,354 (0.0%) | 167.36 | 356.5 | 4.95 | 212.33 | 29,161 | 97.52% (97.81%) | 57,343 | Host NUMA |
+| TEP2 | `8e5c48bb` | 2 | 24 | 3,726 (0.0%) | 107.30 | 375.7 | 8.02 | 518.81 | 85,272 | 97.50% (97.91%) | 53,247 | Host NUMA |
+| DEP4 | `636ade5d` | 4 | 256 | 33,068 (0.0%) | 43.15 | 1,831.5 | 17.48 | 2,250.81 | 319,519 | 96.74% (97.17%) | 305,133 | Host NUMA |
+| DEP8 | `636ade5d` | 8 | 512 | 69,142 (0.0014%) | 53.21 | 930.0 | 15.10 | 2,413.58 | 324,939 | 96.59% (97.02%) | 321,637 | HBM P2P |
 
-| Metric | Formal result |
-| --- | ---: |
-| Output tok/s/chip | 1,325.50 |
-| Input tok/s/chip | 165,194.41 |
-| P90 normalized end-to-end interactivity (tok/s/user) | 66.44 |
-| P90 TTFT | 753.60 ms |
-| P90 ITL | 12.36 ms |
-| Actual KV hit | 96.5396% |
-| Theoretical KV hit | 96.9160% |
-| HBM pages/rank | 333,538 |
+- **DEP8 `636ade5d` (`636ade5d250b9b92ff02c165d117df84b33cd72a`)**: Improved over `8e5c48bb` DEP8 c=512 (`2,236.85` Out/chip, `41.80` P90 E2E) by `+7.90%` Out/chip and `+27.30%` P90 E2E (`76.44` Med E2E, `95,879` waves, `37.82 ms` avg wave, `50.45%` MTP accept). LMCache stored `2,039,505` pages, restored `191,255`, and spilled `258,099` to disk with zero errors.
 
-- **Coverage.** All 18,343 finalized profiling turns scored without errors or exclusions. Drain cancelled three additional requests. Five of 1,422 warmup streams returned HTTP 200 and `[DONE]` without content, triggering `InvalidInferenceResultError`.
-- **First-token latency.** P99 reached 6,659.17 ms. TTFT exceeded 5 s on 256 turns, 10 s on 84 and 20 s on 13. All 13 had at least 32,768 uncached tokens. The maximum was 75.29 s.
-- **Routing.** All 19,768 admissions reconciled by rank. Ranks 0–3 admitted 4,882, 5,186, 5,131 and 4,569 requests respectively. All 3,024 sessions retained affinity.
-- **LMCache.** The daemon stored 528,553 pages and restored 35,867 without spills, disk reads or transfer errors. It recorded 250 unadmitted pages, 13 partial stores and four dropped stores. The engine skipped 313 offloads.
-- **Placement.** Native and LMCache used CPUs 0–43, Envoy 44–45, EPP 46–47 and the client 48–63. CPU overlap appeared in 483 of 799 client samples and 21 additional startup samples. No client sample showed foreign GPU owners. Cleanup succeeded.
+### Formal DEP4 result
+
+**Revision `636ade5d250b9b92ff02c165d117df84b33cd72a` passed AgentX validation at `c=256`** (`submission_valid=true`, `issues=[]`, `33,068` finalized turns, `0.0%` errors, `66.18` Med E2E, `83,791` waves, `43.30 ms` avg wave, `50.38%` MTP accept). Four NUMA0 B200s (`0–3`, server CPUs `0–31`, client CPUs `48–79`) ran NUMA-local host Engram (`305,133` KV pages/rank) and 256 GiB DRAM LMCache (`983,525` pages stored, `70,574` hit, zero errors).
+
+- **Historical DEP4 c=128 (`05115c69`)**: Revision `05115c69ba8e7b3e7c43dbcfe8fe1998f9fc1a96` passed `c=128` validation (`1,325.50` Out/chip, `66.44` P90 E2E, `753.60 ms` P90 TTFT, `12.36 ms` P90 ITL, `18,343` turns, `0` errors, `333,538` KV pg/rank; did not meet [Stage 5 no-regression gates](engram-host-offload.md#verification-and-acceptance-gates)). Revision `636ade5d` raised DEP4 output by `+69.81%` at `2×` concurrency.

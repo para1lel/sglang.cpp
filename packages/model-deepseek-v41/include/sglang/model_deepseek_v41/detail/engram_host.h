@@ -7,12 +7,15 @@ struct EngramHostSource {
     std::string_view values, scales;
 };
 struct EngramHostTable {
-    std::array<const void*, dep_ranks> packed_rows{};
+    std::array<const void*, max_ranks> packed_rows{};
+    std::array<int, max_ranks> rank_numa_nodes{};
+    std::array<int, max_ranks> numa_nodes{};
+    int numa_copies = 0;
     uint32_t total_rows = 0;
     int numa_node = -1;
     size_t mapped_bytes = 0, huge_page_bytes = 0, vmm_alignment_bytes = 0;
 };
-std::shared_ptr<const EngramHostTable>
-load_engram_host_table(const std::array<int, dep_ranks>& devices, EngramHostSource source);
+std::shared_ptr<const EngramHostTable> load_engram_host_table(std::span<const int> devices,
+                                                              EngramHostSource source);
 bool retry_engram_host_releases() noexcept;
 }

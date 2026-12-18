@@ -259,7 +259,7 @@ struct DepMetrics {
     std::int32_t max_waiting_per_rank = 0;
     std::uint64_t cache_epoch = 0;
     std::uint64_t waves = 0;
-    DepRankMetrics ranks[4]{};
+    DepRankMetrics ranks[SGLANG_MODEL_DEP_RANKS_V2]{};
 };
 
 struct LmcacheMetrics {

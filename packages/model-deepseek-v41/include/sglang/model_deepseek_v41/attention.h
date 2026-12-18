@@ -7,7 +7,8 @@ inline constexpr int32_t attention_window = 128, query_heads = 64, query_rank = 
                          attention_tile_rows = 384, prefill_projection_min_rows = 17,
                          attention_projection_prefill_rows = 512,
                          attention_projection_wide_rows = 2048, wide_projection_threshold = 512,
-                         wide_projection_tile = 2048, wide_projection_min_rows = 512;
+                         wide_projection_tile = 2048, wide_projection_min_rows = 512,
+                         wide_projection_preq_rows = 16384, compact_prefill_wide_tile = 256;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
@@ -18,27 +19,49 @@ struct WideProjectionBatch {
     cudaStream_t stream;
 };
 struct WideAttentionWeights {
-    Matrix query_a, query_b, window_kv, output_a, output_b;
+    Matrix query_a, query_b, window_kv, wkv_qa, output_a, output_b, index_query;
 };
 struct WideProjectionConfig {
     int device = 0;
     int out_groups = output_groups;
 };
+struct CompactProjectionSpec {
+    int32_t max_rows;
+    int32_t max_cols;
+    int32_t max_grouped_cols;
+};
+struct WkvQaSplit {
+    const void* src;
+    void* kv;
+    void* qa;
+    int32_t rows;
+    cudaStream_t stream;
+};
 struct WideAttentionProjection {
     explicit WideAttentionProjection(WideProjectionConfig cfg);
     bool enabled(int32_t rows) const noexcept;
     bool prepared() const noexcept;
-    void prepare(std::span<WideAttentionWeights> w, cudaStream_t s);
+    bool supported() const noexcept;
+    void prepare(std::span<WideAttentionWeights> w, cudaStream_t s, Matrix* extra = nullptr);
     void reserve();
+    void reserve_compact(CompactProjectionSpec spec);
+    MhcFp8Out fp8_stage() const noexcept;
+    void pack_bf16(const void* in, int32_t rows, int32_t cols, cudaStream_t s) const;
+    static void split_wkv_qa(WkvQaSplit op);
     void project(Matrix w, const WideProjectionBatch& b) const;
+    void project_prequant(Matrix w, const WideProjectionBatch& b) const;
+    void project_prequant_1sm(Matrix w, const WideProjectionBatch& b) const;
+    void project_prequant_input(Matrix w, const WideProjectionBatch& b, int32_t row_offset,
+                                bool use_1sm) const;
     bool try_project_1sm(Matrix w, const WideProjectionBatch& b) const;
+    bool try_project_grouped_bf16_1sm(Matrix w, const WideProjectionBatch& b) const;
     bool try_project_output_1sm(const WideAttentionWeights& w, const uint8_t* sc,
                                 const WideProjectionBatch& b) const;
     void project_output(const WideAttentionWeights& w, const uint8_t* sc,
                         const WideProjectionBatch& b) const;
     size_t device_bytes() const noexcept;
     int device_, sm_count_ = 0, out_groups_ = output_groups;
-    DeviceBuffer input_, weight_scales_, scales_, intermediate_;
+    DeviceBuffer input_, weight_scales_, scales_, intermediate_, preq_input_, preq_scales_;
 };
 struct AttentionLane {
     int32_t slot, begin, end, prefix_hit, swa_floor;
@@ -48,7 +71,7 @@ struct AttentionLane {
     std::span<const SglangModelDepMediaCaptureV2> media_captures;
 };
 struct AttentionWeights {
-    Matrix query_a, query_b, window_kv, output_a, output_b, compressor, gate, index_key,
+    Matrix query_a, query_b, window_kv, wkv_qa, output_a, output_b, compressor, gate, index_key,
         index_query, index_weights;
     const void *query_norm, *window_norm, *compressor_norm, *index_norm;
     const float* sink;
@@ -128,8 +151,8 @@ struct OwnerCache {
 struct TargetAttention {
     int device;
     int32_t page_tokens, page_capacity, local_heads = query_heads, local_groups = output_groups,
-                                        retained_workspace_rows = 0, gathered_prefill_owner = -1,
-                                        gathered_prefill_layer = -1;
+                                        retained_workspace_rows = 0, compact_prefill_limit = 0,
+                                        gathered_prefill_owner = -1, gathered_prefill_layer = -1;
     std::array<AttentionWeights, target_layers> layers{};
     std::array<WideAttentionWeights, target_layers> wide_weights{};
     std::array<OwnerCache, kv_owner_layers.size()> owners;
@@ -137,7 +160,7 @@ struct TargetAttention {
     DeviceBuffer ring, media_roots, tile_scratch, fused_kv, rope_frequencies;
     size_t fast_prefill_tile_bytes = 0;
     bool padded_decode = false, graph_workspace = false, banked_prefill = false,
-         retained_decode = false, compact_prefill_ready = false;
+         retained_decode = false;
     const FusedPrefillRun* gathered_prefill_run = nullptr;
     AttentionPlan plan, inactive_plan, upper;
     AttentionMetadata<QuerySpan> cut_spans;
@@ -156,6 +179,7 @@ struct TargetAttention {
     struct ForwardIO {
         const void* input = nullptr;
         void* output = nullptr;
+        bool prequant = false;
     };
     void forward_layer(int32_t l, ForwardIO io, cudaStream_t s, bool ret);
     void commit(std::span<const int32_t> ends, cudaStream_t s);

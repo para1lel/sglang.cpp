@@ -38,7 +38,7 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         int hi;
     };
     const std::array specs{
-        Spec{"--max-active", &o.config.max_active, 1, 512},
+        Spec{"--max-active", &o.config.max_active, 1, 1024},
         Spec{"--max-num-batched-tokens", &o.config.max_num_batched_tokens, 1, kMaxStepTokens},
         Spec{"--mtp-steps", &o.config.mtp_steps, 0, 5},
         Spec{"--mtp-k", &o.config.mtp_steps, 0, 5},
@@ -51,6 +51,12 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         Spec{"--dep-max-waiting", &o.dep_max_waiting, 1, 512},
         Spec{"--dep-prefix-rewind", &o.dep_prefix_rewind, 0, 1048576},
         Spec{"--dep-mtp-steps", &o.dep.mtp_steps, 0, 5},
+        Spec{"--dep-mixed-prefill-cap", &o.dep.mixed_prefill_cap, 0, 32768},
+        Spec{"--dep-max-decode-debt", &o.dep.max_decode_debt, 0, 6},
+        Spec{"--dep-max-prefill-hold", &o.dep.max_prefill_hold, 0, 6},
+        Spec{"--dep-single-rank-heavy-debt", &o.dep.single_rank_heavy_debt, 0, 6},
+        Spec{"--dep-prefill-interval", &o.dep.prefill_interval, 0, 256},
+        Spec{"--dep-prefill-flush-cap", &o.dep.prefill_flush_cap, 0, 32768},
     };
     for (int i = 1; i < argc; ++i) {
         const Sv raw(argv[i]);
@@ -79,6 +85,7 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
                 o.dep.mtp_steps = v;
         }
     }
+    o.dep.max_waiting = o.dep_max_waiting;
     return o;
 }
 }
@@ -118,11 +125,12 @@ std::unique_ptr<EngineService> EngineService::create(int argc, const char* const
     } else {
         const auto b = read_model_backend(prov);
         const bool valid_dep =
-            b.pp_size == 1 && ((b.tp_size == 1 && b.dp_size == SGLANG_MODEL_DEP_RANKS_V2 &&
-                                (b.ep_size == 1 || b.ep_size == SGLANG_MODEL_DEP_RANKS_V2)) ||
-                               (b.tp_size == SGLANG_MODEL_DEP_RANKS_V2 && b.dp_size == 1 &&
-                                (b.ep_size == 1 || b.ep_size == SGLANG_MODEL_DEP_RANKS_V2)));
-        chk(valid_dep, "DEP requires PP1 with (TP1,DP4,EP4), (TP4,DP1,EP1), or (TP4,DP1,EP4)");
+            b.pp_size == 1 &&
+            ((b.tp_size == 1 && (b.dp_size == 4 || b.dp_size == SGLANG_MODEL_DEP_RANKS_V2) &&
+              (b.ep_size == 1 || b.ep_size == b.dp_size)) ||
+             ((b.tp_size == 2 || b.tp_size == 4) && b.dp_size == 1 &&
+              (b.ep_size == 1 || b.ep_size == b.tp_size)));
+        chk(valid_dep, "DEP requires PP1 with (TP1,DP4/8,EP1/DP) or (TP2/4,DP1,EP1/TP)");
         const bool graphs = (prof->feature_flags & SGLANG_MODEL_FEAT_DECODE_GRAPHS) != 0U;
         o.config.dp_size = b.dp_size;
         o.config.tp_size = b.tp_size;

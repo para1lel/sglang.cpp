@@ -254,7 +254,7 @@ int32_t comm_place(void* ctx, const int32_t kind, int32_t primary, const int32_t
             req(ranks == 1 || ranks == kTp2Ranks || ranks == kMaxTpRanks,
                 "Placement requires 1, 2, or 4 ranks.");
         else if (kind == SGLANG_GPU_COMM_DEP)
-            req(ranks == kDepRanks, "DEP placement requires 4 ranks.");
+            req(ranks == 2 || ranks == 4 || ranks == 8, "DEP placement requires 2, 4, or 8 ranks.");
         else
             throw std::invalid_argument("Unknown comm kind");
         int cnt = 0;
@@ -364,7 +364,7 @@ int32_t comm_allreduce_rms_quantize(SglangGpuCommGroupV2* group, void* const* bu
         auto& g = *grp.tp;
         int32_t fused = 0;
         if (hidden_size == static_cast<int32_t>(kTokenDim) && row_count > 0 &&
-            row_count <= kTwoshotRows && g.devices.size() == kTp2Ranks && g.mnnvl &&
+            row_count <= kRnMaxRows && g.devices.size() == kTp2Ranks && g.mnnvl &&
             !g.mnnvl->failed && buffers != nullptr && streams != nullptr && rows != nullptr &&
             gains != nullptr &&
             g.mnnvl->try_rms_quantize(buffers, streams, rows, gains, static_cast<int>(row_count))) {
@@ -406,10 +406,11 @@ int32_t comm_dep_exchange(SglangGpuCommGroupV2* group, const SglangGpuDepRankExc
             grp.dep->exchange(ranks, rank_count);
             return;
         }
-        req(grp.tp != nullptr && grp.tp->devices.size() == kDepRanks,
-            "DEP exchange requires a 4-rank DEP or TP group");
-        dep_exchange_comms(grp.tp->devices.data(), grp.tp->comms.data(), grp.tp->failed, ranks,
-                           rank_count);
+        req(grp.tp != nullptr && (grp.tp->devices.size() == 2 || grp.tp->devices.size() == 4 ||
+                                  grp.tp->devices.size() == 8),
+            "DEP exchange requires a 2-, 4-, or 8-rank DEP or TP group");
+        dep_exchange_comms(grp.tp->devices.data(), grp.tp->comms.data(), grp.tp->devices.size(),
+                           grp.tp->failed, ranks, rank_count);
     });
 }
 

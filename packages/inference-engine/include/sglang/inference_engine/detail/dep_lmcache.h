@@ -14,6 +14,12 @@ struct DepOffloadDone {
     uint32_t page_count = 0;
     std::vector<int32_t> pin_leaves;
 };
+struct DepStagedOffload {
+    int rank = 0;
+    std::vector<uint32_t> page_ids;
+    std::vector<SglangKvKeyV1> keys;
+    std::vector<int32_t> pin_leaves;
+};
 struct DepLoadRequest {
     int rank = 0;
     cache::DepPrefix base{};
@@ -53,6 +59,18 @@ class DepLmcache {
     void submit_offload_wave(int rank, cache::DepPageCache& cache,
                              std::span<const cache::DepPublishedPage> pages,
                              std::span<const std::size_t> run_ends);
+    void tick_offload_age(int rank, cache::DepPageCache& cache);
+    void stage_offload_wave(int rank, cache::DepPageCache& cache,
+                            std::span<const cache::DepPublishedPage> pages,
+                            std::span<const std::size_t> run_ends,
+                            std::vector<DepStagedOffload>& out);
+    void tick_offload_age_staged(int rank, cache::DepPageCache& cache,
+                                 std::vector<DepStagedOffload>& out);
+    void dispatch_offload_batch(std::vector<DepStagedOffload>& batch);
+    void stage_flush_offload_rank(int rank, cache::DepPageCache& cache,
+                                  std::vector<DepStagedOffload>& out);
+    void flush_offload_rank(int rank, cache::DepPageCache& cache);
+    void discard_pending_offloads(int rank, cache::DepPageCache& cache) noexcept;
     void submit_load(DepLoadRequest req);
     void drain_completions(std::vector<DepOffloadDone>& offloads_out,
                            std::vector<DepLoadDone>& loads_out);

@@ -20,7 +20,7 @@ struct ImageInput {
 struct RequestImage {
     std::shared_ptr<const ImageInput> input;
     int32_t offset;
-    std::array<DeviceBuffer, dep_ranks> embeddings;
+    std::array<DeviceBuffer, max_ranks> embeddings;
 };
 struct ImageSlice {
     RequestImage* image;
@@ -30,7 +30,7 @@ std::vector<RequestImage> request_images(const void* inst, const SglangModelMedi
                                          std::span<const int32_t> tok);
 struct Settings {
     std::filesystem::path checkpoint = "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash";
-    int32_t device = 0, draft_steps = 5, tp_size = 1, dp_size = dep_ranks, ep_size = dep_ranks;
+    int32_t device = 0, draft_steps = 5, tp_size = 1, dp_size = 4, ep_size = 4;
     double utilization = default_gpu_memory_utilization;
     bool model_sampling = true;
     bool engram_host_offload = true;
@@ -73,7 +73,7 @@ struct Runtime {
     const SglangCapabilityV1 gpu_runtime;
     const SglangTokenizerV2& tok_api;
     std::unique_ptr<SglangTokenizerHandleV2, void (*)(SglangTokenizerHandleV2*)> tok_handle;
-    std::array<int, dep_ranks> devices;
+    std::vector<int> devices;
     Checkpoint checkpoint;
     std::string checkpoint_path, generation_defaults;
     SglangModelScalarProfileV2 profile{};
@@ -125,8 +125,8 @@ struct TargetModel {
     void reserve_workspace(int32_t rows);
     void prepare_transport();
     void prepare_decode_graphs(int32_t max_rows, bool capture = true, bool ret = false);
-    void prepare_attention(const std::array<TargetAttentionSpec, dep_ranks>& s, bool graph = false);
-    void forward(const std::array<TargetRankBatch, dep_ranks>& b, bool graph = false);
+    void prepare_attention(std::span<const TargetAttentionSpec> s, bool graph = false);
+    void forward(std::span<const TargetRankBatch> b, bool graph = false);
     std::span<const float> logits(int32_t r, std::span<const int32_t> rows);
     float* launch_logits(int32_t r, std::span<const int32_t> rows,
                          std::span<const TargetScoreRange> ranges,
@@ -136,10 +136,10 @@ struct TargetModel {
     std::span<const float> read_sample_logits(SampleLogitSlice s);
     void commit(int32_t r, std::span<const int32_t> ends, std::span<const TargetContext> contexts);
     void restore_media_root(MediaRootRestore rr);
-    std::array<DraftModel*, dep_ranks> draft() const noexcept;
+    std::vector<DraftModel*> draft() const;
     size_t index_page_bytes(int32_t r) const noexcept;
     size_t device_bytes() const noexcept;
-    std::array<cudaStream_t, dep_ranks> streams() const noexcept;
+    std::vector<cudaStream_t> streams() const;
     void quiesce_kv_transfer() const;
     void synchronize() const;
     std::shared_ptr<TargetState> state_;

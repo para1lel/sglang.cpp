@@ -201,7 +201,7 @@ struct DepMetrics {
     int32_t rank_count = 0, max_active_per_rank = 0, max_target_rows_per_rank = 0, rewind_rows = 0,
             page_tokens = 0, page_bytes = 0, page_capacity_per_rank = 0, max_waiting_per_rank = 0;
     uint64_t cache_epoch = 0, waves = 0;
-    DepRankMetrics ranks[4]{};
+    DepRankMetrics ranks[SGLANG_MODEL_DEP_RANKS_V2]{};
 };
 struct EngineMetrics {
     PrefixCacheStats cache;

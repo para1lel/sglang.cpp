@@ -20,7 +20,7 @@ inline constexpr int32_t attention_prefill = 0, attention_decode = 1, head_width
                          expert_tile_rows = 32, compact_projection_pair_rows = 32,
                          retained_projection_pair_min_rows = 33,
                          retained_projection_pair_max_rows = 384, qkv_projection_input_width = 5120,
-                         qkv_projection_query_rank = 1280, dep_ranks = 4, hidden_width = 5120,
+                         qkv_projection_query_rank = 1280, dep_ranks = 8, hidden_width = 5120,
                          vocabulary = 129280, engram_lookbacks = 4, engram_columns = 24,
                          engram_row_width = 256, engram_scale_width = 8, draft_block_size = 5,
                          draft_window = 128, draft_output_groups = 8, draft_output_reduction = 4096,
@@ -100,6 +100,7 @@ struct Bf16Projection {
 };
 struct VocabShards {
     const void* ptr[dep_ranks];
+    int32_t num_shards;
 };
 cudaError_t linear(const void* in, Matrix w, void* out, int32_t n, Scalar in_t, Scalar out_t,
                    cudaStream_t s);

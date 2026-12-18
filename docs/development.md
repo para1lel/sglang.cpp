@@ -38,7 +38,7 @@ Build DeepSeek `ops-deepseek-v41` (SM100a CUDA) and `model-deepseek-v41` (C++23)
 
 ### Repository fixtures
 
-Keep maintained fixtures (including the four `compact-c16.*.sqlite` databases) in root `fixtures/`. Git hooks track regular fixture files up to **25 MiB (26,214,400 bytes)** each, including subdirectories. Keep larger fixtures local (e.g., via `.git/info/exclude`) and write temporary outputs to ignored `artifacts/`.
+Keep maintained fixtures in root `fixtures/`. Git hooks track regular fixture files up to **25 MiB (26,214,400 bytes)** each, including subdirectories. Keep larger fixtures local (e.g., via `.git/info/exclude`) and write temporary outputs to ignored `artifacts/`.
 
 ### Native header placement
 

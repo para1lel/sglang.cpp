@@ -33,7 +33,7 @@ Keep Python packages in Pixi, executables under the user's `bin`, runtimes in `s
 configuration in `config` and disposable output in `cache` or ignored project `artifacts/`.
 Use the configured centralized directory for additional Pixi environments and the existing npm
 prefix for global Node tools. Use the host driver and user CUDA 13.4 compatibility libraries.
-Use the local HTTP proxy at `127.0.0.1:7890` for network operations.
+Use the local HTTP proxy at `127.0.0.1:12233` for network operations.
 Keep weights at `/data0/shared/Qwen3.8-27B-FP8`.
 
 ## Integrating changes
@@ -43,7 +43,7 @@ Install the hook dependencies from the repository root with the default Pixi Pyt
 ```bash
 PIP_CONFIG_FILE=/dev/null NO_PROXY= no_proxy= \
     /data1/shared/dongwu.chen/.pixi/envs/default/bin/python -I -m pip --isolated \
-    --disable-pip-version-check --proxy http://127.0.0.1:7890 \
+    --disable-pip-version-check --proxy http://127.0.0.1:12233 \
     install --index-url https://pypi.org/simple -r .agents/checks/requirements.txt
 git config --local core.hooksPath .githooks
 ```

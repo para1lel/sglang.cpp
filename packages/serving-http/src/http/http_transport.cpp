@@ -36,10 +36,10 @@ using namespace std::chrono_literals;
 using detail::ParsedHttpReq;
 using detail::ReadSt;
 
-constexpr std::size_t kMaxConns = 512;
+constexpr std::size_t kMaxConns = 1536;
 constexpr int kIdle = -1;
 constexpr int kExit = -2;
-constexpr std::size_t kMaxRejects = 32;
+constexpr std::size_t kMaxRejects = 64;
 
 struct BusyReplies {
     Str head = detail::busy_response(true, false);
@@ -360,7 +360,7 @@ struct HttpTransport::Impl {
         if (pfds[listeners].fd < 0)
             throw std::runtime_error("eventfd failed");
         for (int rank = 0; rank < dp_size; ++rank) {
-            if (listen(pfds[static_cast<std::size_t>(rank)].fd, 512) != 0) {
+            if (listen(pfds[static_cast<std::size_t>(rank)].fd, 1024) != 0) {
                 const int err = errno;
                 throw std::runtime_error("Failed to listen on 127.0.0.1:" +
                                          std::to_string(port + rank) + ": " + std::strerror(err));

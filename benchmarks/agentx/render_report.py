@@ -44,7 +44,10 @@ def main() -> None:
         "--run",
         action="append",
         required=True,
-        help='Run spec: label="TP4 · c=8" topology=tp4 concurrency=8 dir=... score=...',
+        help=(
+            'Run spec: label="TP2 · c=8" topology=tp2 concurrency=8 dir=... score=... '
+            "(supports tp2/tep2/tp4/tep4/dep4/dep8; chips defaults to tp*dp)"
+        ),
     )
     parser.add_argument("--output", "-o", type=Path, required=True, help="Output HTML path")
     parser.add_argument("--title", default=DEFAULT_TITLE, help="Report page title")

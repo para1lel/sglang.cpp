@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from accuracy_metrics import checked_scores, distribution_evidence, head_gap, validate_step
 from live_http import ApiClient
+
+if TYPE_CHECKING:
+    from accuracy_metrics import DistributionEvidence, HeadGap
 
 DEFAULT_TOP_K = 20
 DEFAULT_DECODE_TOKENS = 24
 DEFAULT_PREFILL_SCORE_TOKENS = 16
 DEFAULT_TIMEOUT = 300.0
-MIN_TAIL_PROB = 1e-12
 TOKEN_ID_RE = re.compile(r"^token_id:(\d+)$")
 HEAD_LOGPROB_FLOOR = -5.0
 LONG_2K_RECORDS = 84
@@ -45,8 +49,8 @@ class StepDist:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> StepDist:
-        pairs = tuple((int(tid), float(lp)) for tid, lp in raw["top"])
-        return cls(token_id=int(raw["token_id"]), logprob=float(raw["logprob"]), top=pairs)
+        pairs = tuple((tid, lp) for tid, lp in raw["top"])
+        return cls(token_id=raw["token_id"], logprob=raw["logprob"], top=pairs)
 
 
 @dataclass(frozen=True)
@@ -199,8 +203,11 @@ class StepComparison:
     head_mean_abs_diff: float
     max_abs_diff: float
     mean_abs_diff: float
-    kl_ref_cand: float
+    kl_ref_cand: float | None
     js_divergence: float
+    evidence: DistributionEvidence
+    head_gap: HeadGap
+    concentrated: bool
     ref_top1: int
     cand_top1: int
     ref_top1_lp: float
@@ -217,42 +224,48 @@ class SequenceComparison:
     head_mean_abs_diff: float
     max_abs_diff: float
     mean_abs_diff: float
-    max_kl: float
-    mean_kl: float
+    max_kl: float | None
+    mean_kl: float | None
     max_js: float
     mean_js: float
     top1_matches: int
     near_tie_flips: int
     hard_top1_mismatches: int
     worst_step: dict[str, Any] | None
+    min_unconcentrated_shared: int | None = None
+    concentrated_positions: list[int] = field(default_factory=list)
+    mean_shared_js: float = 0.0
+    mean_upper_js: float = 0.0
+    min_shared_step: dict[str, Any] | None = None
+    first_step: StepComparison | None = None
+    top1_flips: list[StepComparison] = field(default_factory=list)
+    worst_head_gap: HeadGap | None = None
 
-    def check(self, thresholds: Thresholds, label: str) -> list[str]:
+    def check(
+        self, thresholds: Thresholds, label: str, *, concentrated_support: bool = False
+    ) -> list[str]:
         failures: list[str] = []
         if self.steps_compared == 0:
             return [f"{label}: zero steps compared"]
-        if self.min_shared_tokens < thresholds.min_shared_tokens:
+        overlap = self.min_shared_tokens
+        if concentrated_support and thresholds == DEEPSEEK_CROSS_THRESHOLDS:
+            overlap = self.min_unconcentrated_shared
+        if overlap is not None and overlap < thresholds.min_shared_tokens:
             failures.append(
-                f"{label}: min_shared_tokens={self.min_shared_tokens} "
-                f"< {thresholds.min_shared_tokens}"
+                f"{label}: min_shared_tokens={overlap} < {thresholds.min_shared_tokens}"
             )
-        if self.head_max_abs_diff > thresholds.head_max_abs_diff:
+        gates = ("head_max_abs_diff", "head_mean_abs_diff", "mean_abs_diff", "max_js", "mean_js")
+        for name in gates:
+            value, cap = getattr(self, name), getattr(thresholds, name)
+            if value > cap:
+                decimals = 5 if name.endswith("js") else 4
+                failures.append(f"{label}: {name}={value:.{decimals}f} > {cap:.{decimals}f}")
+        gap = self.worst_head_gap
+        if gap and gap.abs_diff_lower > thresholds.head_max_abs_diff >= self.head_max_abs_diff:
             failures.append(
-                f"{label}: head_max_abs_diff={self.head_max_abs_diff:.4f} "
-                f"> {thresholds.head_max_abs_diff:.4f}"
+                f"{label}: token {gap.token_id} at step {gap.position} has a logprob gap "
+                f">= {gap.abs_diff_lower:.4f} > {thresholds.head_max_abs_diff:.4f}"
             )
-        if self.head_mean_abs_diff > thresholds.head_mean_abs_diff:
-            failures.append(
-                f"{label}: head_mean_abs_diff={self.head_mean_abs_diff:.4f} "
-                f"> {thresholds.head_mean_abs_diff:.4f}"
-            )
-        if self.mean_abs_diff > thresholds.mean_abs_diff:
-            failures.append(
-                f"{label}: mean_abs_diff={self.mean_abs_diff:.4f} > {thresholds.mean_abs_diff:.4f}"
-            )
-        if self.max_js > thresholds.max_js:
-            failures.append(f"{label}: max_js={self.max_js:.5f} > {thresholds.max_js:.5f}")
-        if self.mean_js > thresholds.mean_js:
-            failures.append(f"{label}: mean_js={self.mean_js:.5f} > {thresholds.mean_js:.5f}")
         if self.hard_top1_mismatches > thresholds.max_hard_top1_mismatches:
             failures.append(
                 f"{label}: hard_top1_mismatches={self.hard_top1_mismatches} "
@@ -278,9 +291,10 @@ def _sglang_step(
     top_rows: list[list[Any]],
     width: int,
 ) -> StepDist:
-    lp, tid = float(selected_row[0]), int(selected_row[1])
-    pairs = [(int(item[1]), float(item[0])) for item in top_rows]
-    return StepDist(token_id=tid, logprob=lp, top=_sort_top(pairs, width))
+    if len(top_rows) != width:
+        raise ValueError(f"Expected {width} distinct native top logprobs")
+    pairs = [(item[1], item[0]) for item in top_rows]
+    return StepDist(selected_row[1], selected_row[0], _sort_top(pairs, width))
 
 
 def _vllm_step(
@@ -312,12 +326,28 @@ class EngineAdapter:
         self.model = model or self._discover_model()
         self.info = client.native_info() if engine == "sglang" else {}
         self.generate_client = client
+        self.dp_rank = dp_rank
+        self.observations: list[dict[str, Any]] | None = None
+        self.vocab_size: int | None = None
         self._vllm_headers = None
         if dp_rank is not None:
+            if type(dp_rank) is not int or dp_rank < 0:
+                raise ValueError(f"Invalid DP rank {dp_rank!r}")
             if engine == "sglang":
                 self.generate_client = client.backend(dp_rank, self.info["dp_size"])
             else:
                 self._vllm_headers = {"X-data-parallel-rank": str(dp_rank)}
+
+    def paired(self, case_index: int) -> EngineAdapter:
+        """Bind all native legs of a comparison without moving other gateway requests."""
+        if self.dp_rank is not None:
+            return self
+        size = self.info["dp_size"]
+        rank = case_index % size
+        paired = copy.copy(self)
+        paired.dp_rank = rank
+        paired.generate_client = self.client.backend(rank, size)
+        return paired
 
     def _discover_model(self) -> str:
         models = self.client.ok_json("GET", "/v1/models")["data"]
@@ -325,12 +355,26 @@ class EngineAdapter:
             raise RuntimeError(f"No models reported by {self.client.base_url}")
         return str(models[0]["id"])
 
+    def observe(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        native = path in {"/generate", "/v1/score"}
+        client = self.generate_client if native else self.client
+        rank = self.dp_rank if native else None
+        if rank is not None:
+            payload["data_parallel_rank"] = rank
+        salt = payload.get("cache_salt")
+        headers = {"X-Correlation-ID": salt} if salt else None
+        if self.observations is None:
+            return client.ok_json("POST", path, payload, headers=headers)
+        record = {"endpoint": client.base_url + path, "rank": rank, "request": payload}
+        self.observations.append(record)
+        body = client.ok_json("POST", path, payload, headers=headers)
+        record["response"] = body
+        return body
+
     def _generate(self, payload: dict[str, Any], cfg: RequestOptions) -> dict[str, Any]:
-        headers = None
         if cfg.cache_salt:
             payload["cache_salt"] = cfg.cache_salt
-            headers = {"X-Correlation-ID": cfg.cache_salt}
-        return self.generate_client.ok_json("POST", "/generate", payload, headers=headers)
+        return self.observe("/generate", payload)
 
     def tokenize(self, text: str, *, prepend_bos: int | None = None) -> list[int]:
         target = self.tok_client or self.client
@@ -381,8 +425,13 @@ class EngineAdapter:
             "logprob_start_len": start_pos - 1,
             "sampling_params": {"temperature": 0.0, "ignore_eos": True, "max_new_tokens": 1},
         }
-        body = self._generate(payload, cfg)
-        meta = body["meta_info"]
+        return self.parse_native(payload, self._generate(payload, cfg), vocab_size=self.vocab_size)
+
+    @staticmethod
+    def _prompt_steps(payload: dict[str, Any], meta: dict[str, Any]) -> tuple[StepDist, ...]:
+        full_ids = payload["input_ids"]
+        start_pos = payload["logprob_start_len"] + 1
+        width = payload["top_logprobs_num"]
         in_sel = meta["input_token_logprobs"]
         in_top = meta["input_top_logprobs"]
         expected = len(full_ids) - start_pos + 1
@@ -390,25 +439,16 @@ class EngineAdapter:
             raise RuntimeError(
                 f"Expected {expected} prompt logprob rows, got {len(in_sel)}/{len(in_top)}"
             )
+        if not 0 < start_pos < len(full_ids) or type(in_sel[0][1]) is not int:
+            raise ValueError("Invalid prompt logprob offset or ID")
+        if in_sel[0][:2] != [None, full_ids[start_pos - 1]] or in_top[0] is not None:
+            raise ValueError("Invalid prompt logprob sentinel")
         steps = tuple(
-            _sglang_step(in_sel[idx], in_top[idx], cfg.top_k) for idx in range(1, len(in_sel))
+            _sglang_step(in_sel[idx], in_top[idx], width) for idx in range(1, len(in_sel))
         )
-        out_steps = tuple(
-            _sglang_step(sel, top, cfg.top_k)
-            for sel, top in zip(
-                meta["output_token_logprobs"], meta["output_top_logprobs"], strict=True
-            )
-        )
-        return SequenceRun(
-            prompt_tokens=int(meta["prompt_tokens"]),
-            cached_tokens=int(meta.get("cached_tokens", 0)),
-            output_ids=tuple(int(tok) for tok in body["output_ids"]),
-            prefill_steps=steps,
-            decode_steps=out_steps,
-            mtp_drafted_tokens=int(meta.get("mtp_drafted_tokens", 0)),
-            mtp_accepted_tokens=int(meta.get("mtp_accepted_tokens", 0)),
-            mtp_rounds=int(meta.get("mtp_rounds", 0)),
-        )
+        if [step.token_id for step in steps] != full_ids[start_pos:]:
+            raise ValueError("Prompt logprob IDs differ from the forced continuation")
+        return steps
 
     def _sglang_decode(
         self,
@@ -427,21 +467,48 @@ class EngineAdapter:
         if cfg.with_logprobs:
             payload["return_logprob"] = True
             payload["top_logprobs_num"] = cfg.top_k
-        body = self._generate(payload, cfg)
+        return self.parse_native(payload, self._generate(payload, cfg), vocab_size=self.vocab_size)
+
+    @staticmethod
+    def parse_native(
+        payload: dict[str, Any], body: dict[str, Any], *, vocab_size: int | None = None
+    ) -> SequenceRun:
         meta = body["meta_info"]
+        ids = tuple(body["output_ids"])
+        prompt = len(payload["input_ids"])
+        count = payload["sampling_params"]["max_new_tokens"]
+        cached = meta["cached_tokens"]
+        counts = meta["prompt_tokens"], meta["completion_tokens"], len(ids)
+        if any(type(v) is not int for v in counts) or counts != (prompt, count, count):
+            raise ValueError(f"Native counts disagree with prompt={prompt} completion={count}")
+        if type(cached) is not int or not 0 <= cached <= prompt:
+            raise ValueError(f"Invalid cached_tokens={cached!r}")
+        for tokens in (payload["input_ids"], ids):
+            if any(type(i) is not int or i < 0 or (vocab_size and i >= vocab_size) for i in tokens):
+                raise ValueError("Invalid native token ID")
+        prefill = ()
+        if "logprob_start_len" in payload:
+            prefill = EngineAdapter._prompt_steps(payload, meta)
         decode_steps: tuple[StepDist, ...] = ()
-        if cfg.with_logprobs:
+        if payload.get("return_logprob"):
             decode_steps = tuple(
-                _sglang_step(sel, top, cfg.top_k)
+                _sglang_step(sel, top, payload["top_logprobs_num"])
                 for sel, top in zip(
                     meta["output_token_logprobs"], meta["output_top_logprobs"], strict=True
                 )
             )
+            if tuple(step.token_id for step in decode_steps) != ids:
+                raise ValueError("Native output logprob IDs differ from emitted IDs")
+        for step in prefill:
+            validate_step(step, vocab_size, greedy=False)
+        greedy = payload["sampling_params"].get("temperature") == 0
+        for step in decode_steps:
+            validate_step(step, vocab_size, greedy=greedy)
         return SequenceRun(
-            prompt_tokens=int(meta["prompt_tokens"]),
-            cached_tokens=int(meta.get("cached_tokens", 0)),
-            output_ids=tuple(int(tok) for tok in body["output_ids"]),
-            prefill_steps=(),
+            prompt_tokens=prompt,
+            cached_tokens=cached,
+            output_ids=ids,
+            prefill_steps=prefill,
             decode_steps=decode_steps,
             mtp_drafted_tokens=int(meta.get("mtp_drafted_tokens", 0)),
             mtp_accepted_tokens=int(meta.get("mtp_accepted_tokens", 0)),
@@ -537,25 +604,6 @@ class EngineAdapter:
         )
 
 
-def _support_probs(
-    dist_map: dict[int, float],
-    support: list[int],
-) -> list[float]:
-    raw_in = {tid: math.exp(lp) for tid, lp in dist_map.items()}
-    in_mass = sum(raw_in.values())
-    tail = max(MIN_TAIL_PROB, 1.0 - min(in_mass, 1.0 - MIN_TAIL_PROB))
-    missing = [tid for tid in support if tid not in raw_in]
-    miss_share = tail / (len(missing) + 1)
-    probs = [raw_in.get(tid, miss_share) for tid in support]
-    probs.append(miss_share)
-    total = sum(probs)
-    return [val / total for val in probs]
-
-
-def _kl_div(p: list[float], q: list[float]) -> float:
-    return sum(pi * math.log(pi / qi) for pi, qi in zip(p, q, strict=True) if pi > 0.0)
-
-
 def compare_step(
     ref: StepDist,
     cand: StepDist,
@@ -563,8 +611,8 @@ def compare_step(
     position: int,
     tie_margin: float,
 ) -> StepComparison:
-    ref_map = dict(ref.top)
-    cand_map = dict(cand.top)
+    ref_map = checked_scores(ref.top, ref.token_id, ref.logprob)
+    cand_map = checked_scores(cand.top, cand.token_id, cand.logprob)
     shared = sorted(ref_map.keys() & cand_map.keys())
     diffs = [abs(ref_map[tid] - cand_map[tid]) for tid in shared]
     max_diff = max(diffs) if diffs else float("inf")
@@ -574,12 +622,7 @@ def compare_step(
     head_diffs = [abs(ref_map[tid] - cand_map[tid]) for tid in head_ids]
     head_max = max(head_diffs) if head_diffs else float("inf")
     head_mean = sum(head_diffs) / len(head_diffs) if head_diffs else float("inf")
-    support = sorted(ref_map.keys() | cand_map.keys())
-    p_dist = _support_probs(ref_map, support)
-    q_dist = _support_probs(cand_map, support)
-    m_dist = [0.5 * (pi + qi) for pi, qi in zip(p_dist, q_dist, strict=True)]
-    kl_val = _kl_div(p_dist, q_dist)
-    js_val = 0.5 * _kl_div(p_dist, m_dist) + 0.5 * _kl_div(q_dist, m_dist)
+    evidence = distribution_evidence(ref_map, cand_map, shared)
     cand_top1 = cand.top[0][0]
     ref_cand_lp = ref_map.get(cand_top1)
     top1_match = cand_top1 == ref_top1
@@ -594,8 +637,19 @@ def compare_step(
         head_mean_abs_diff=head_mean,
         max_abs_diff=max_diff,
         mean_abs_diff=mean_diff,
-        kl_ref_cand=kl_val,
-        js_divergence=js_val,
+        kl_ref_cand=evidence.shared_kl,
+        js_divergence=evidence.lower_js,
+        evidence=evidence,
+        head_gap=head_gap(ref, cand, (ref_map, cand_map), HEAD_LOGPROB_FLOOR, position),
+        concentrated=(
+            top1_match
+            and ref.token_id == cand.token_id
+            and len(ref.top) == len(cand.top) == DEFAULT_TOP_K
+            and max(evidence.reference_remainder, evidence.candidate_remainder)
+            < math.exp(HEAD_LOGPROB_FLOOR)
+            and {i for i, lp in ref.top if lp >= HEAD_LOGPROB_FLOOR}
+            == {i for i, lp in cand.top if lp >= HEAD_LOGPROB_FLOOR}
+        ),
         ref_top1=ref_top1,
         cand_top1=cand_top1,
         ref_top1_lp=ref_top1_lp,
@@ -610,25 +664,16 @@ def compare_sequences(
     cand_steps: tuple[StepDist, ...],
     *,
     tie_margin: float,
+    decode: bool = False,
 ) -> SequenceComparison:
-    count = min(len(ref_steps), len(cand_steps))
+    count = len(ref_steps)
+    if count != len(cand_steps):
+        raise ValueError("Cannot compare unequal score histories")
+    if any(ref_steps[i].token_id != cand_steps[i].token_id for i in range(count - int(decode))):
+        raise ValueError("Different forced IDs or history beyond the first decode split")
     if count == 0:
-        return SequenceComparison(
-            0,
-            0,
-            float("inf"),
-            float("inf"),
-            float("inf"),
-            float("inf"),
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0,
-            0,
-            0,
-            None,
-        )
+        inf = math.inf
+        return SequenceComparison(0, 0, inf, inf, inf, inf, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, None)
     results = [
         compare_step(ref_steps[i], cand_steps[i], position=i, tie_margin=tie_margin)
         for i in range(count)
@@ -637,21 +682,30 @@ def compare_sequences(
         results,
         key=lambda item: (item.hard_top1_mismatch, item.js_divergence, item.head_max_abs_diff),
     )
+    kl = [r.kl_ref_cand for r in results if r.kl_ref_cand is not None]
     return SequenceComparison(
         steps_compared=count,
+        min_unconcentrated_shared=min(
+            (r.shared_tokens for r in results if not r.concentrated), default=None
+        ),
+        concentrated_positions=[r.position for r in results if r.concentrated],
+        mean_shared_js=math.fsum(r.evidence.shared_js for r in results) / count,
+        mean_upper_js=math.fsum(r.evidence.upper_js for r in results) / count,
         min_shared_tokens=min(item.shared_tokens for item in results),
+        min_shared_step=asdict(min(results, key=lambda item: item.shared_tokens)),
+        first_step=results[0],
+        top1_flips=[r for r in results if not r.top1_match],
+        worst_head_gap=max((r.head_gap for r in results), key=lambda g: g.abs_diff_lower),
         head_max_abs_diff=max(item.head_max_abs_diff for item in results),
         head_mean_abs_diff=sum(item.head_mean_abs_diff for item in results) / count,
         max_abs_diff=max(item.max_abs_diff for item in results),
         mean_abs_diff=sum(item.mean_abs_diff for item in results) / count,
-        max_kl=max(item.kl_ref_cand for item in results),
-        mean_kl=sum(item.kl_ref_cand for item in results) / count,
+        max_kl=max(kl) if len(kl) == count else None,
+        mean_kl=math.fsum(kl) / count if len(kl) == count else None,
         max_js=max(item.js_divergence for item in results),
         mean_js=sum(item.js_divergence for item in results) / count,
         top1_matches=sum(int(item.top1_match) for item in results),
-        near_tie_flips=sum(
-            int(not item.top1_match and not item.hard_top1_mismatch) for item in results
-        ),
+        near_tie_flips=sum(not r.top1_match and not r.hard_top1_mismatch for r in results),
         hard_top1_mismatches=sum(int(item.hard_top1_mismatch) for item in results),
         worst_step=asdict(worst),
     )
@@ -704,18 +758,24 @@ def check_fastpath_tokens(
     label: str,
 ) -> tuple[int | None, str | None]:
     div = first_divergence_index(ref_ids, fast_ids)
+    if len(ref_steps) != len(ref_ids) or len(ref_ids) != len(fast_ids) or not ref_ids:
+        return div, f"{label}: unscorable fastpath, missing or unequal token rows"
     if div is None:
         return None, None
+    for i in range(div):
+        if ref_steps[i].token_id != ref_ids[i]:
+            return div, f"{label}: unscorable at step {div}, LP history diverged at step {i}"
     step = ref_steps[div]
-    ref_map = dict(step.top)
-    ref_top1, ref_top1_lp = step.top[0]
-    fast_tok = fast_ids[div]
-    fast_lp = ref_map.get(fast_tok)
-    if fast_lp is not None and (ref_top1_lp - fast_lp) <= tie_margin:
+    top = dict(step.top)
+    if not top or len(top) != len(step.top):
+        return div, f"{label}: unscorable at step {div}, missing or duplicate top IDs"
+    best, lp = step.top[0]
+    left, right = ref_ids[div], fast_ids[div]
+    if all(tid in top and lp - top[tid] <= tie_margin for tid in (left, right)):
         return div, None
     return div, (
-        f"{label}: fastpath diverged at step {div} (ref={ref_top1} lp={ref_top1_lp:.4f}, "
-        f"fast={fast_tok} ref_lp={fast_lp})"
+        f"{label}: fastpath diverged at step {div} (top1={best} lp={lp:.4f}, "
+        f"ref={left} ref_lp={top.get(left)}, fast={right} fast_lp={top.get(right)})"
     )
 
 
@@ -923,13 +983,8 @@ def _main() -> None:
         tokenizer_url=args.tokenizer_url,
         dp_rank=args.dp_rank,
     )
-    payload = capture_reference(
-        adapter,
-        CaptureOptions(
-            bos_token_id=args.bos_token_id,
-            include_long_65k=args.include_long_65k,
-        ),
-    )
+    opts = CaptureOptions(bos_token_id=args.bos_token_id, include_long_65k=args.include_long_65k)
+    payload = capture_reference(adapter, opts)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     summary = {name: case["prompt_tokens"] for name, case in payload["cases"].items()}

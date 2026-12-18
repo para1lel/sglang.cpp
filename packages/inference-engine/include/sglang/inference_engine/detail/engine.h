@@ -32,6 +32,13 @@ struct DepOptions {
     int32_t max_target_rows = 32768;
     int32_t mtp_steps = 5;
     int32_t cuda_graphs = 0;
+    int32_t mixed_prefill_cap = 0;
+    int32_t max_decode_debt = -1;
+    int32_t max_prefill_hold = -1;
+    int32_t single_rank_heavy_debt = 0;
+    int32_t prefill_interval = 0;
+    int32_t prefill_flush_cap = 0;
+    int32_t max_waiting = 128;
 };
 struct SchedulerOptions {
     EngineConfig config{};

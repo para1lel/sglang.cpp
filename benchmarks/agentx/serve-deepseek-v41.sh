@@ -6,13 +6,13 @@ source "$here/deepseek-v41.sh"
 
 usage() {
     printf 'Usage: bash %s native-deepseek-v41 [<port>] <server-bin> <runtime-manifest> ' "$0" >&2
-    printf '[--topology <tp4|tep4|dep4>] [--eager] [--lmcache-disable[=BOOL]] ' >&2
+    printf '[--topology <tp2|tep2|tp4|tep4|dep4|dep8>] [--eager] [--lmcache-disable[=BOOL]] ' >&2
     printf '[--engram-host-offload [BOOL] | --engram-host-offload=BOOL ' >&2
     printf '| --no-engram-host-offload]\n' >&2
     printf '       Engram BOOL: true|false|1|0|on|off (default on)\n' >&2
     printf '       Port defaults to 17384, also accepts --port N or --port=N.\n' >&2
-    printf '       Native DEP4 uses loopback ports N through N+7.\n' >&2
-    printf '       bash %s vllm-deepseek-v41 [--topology <tp4|tep4|dep4> | tp4|tep4|dep4]\n' \
+    printf '       Native DEP4 uses loopback ports N through N+7; DEP8 uses N through N+11.\n' >&2
+    printf '       bash %s vllm-deepseek-v41 [--topology <tp2|tep2|tp4|tep4|dep4|dep8>]\n' \
         "$0" >&2
     exit 2
 }
@@ -25,32 +25,119 @@ record_command() {
 }
 
 configure_topology() {
+    topology_extra=()
     case $1 in
+        tp2)
+            topology=tp2 tp_size=2 dp_size=1 ep_size=1 world_size=2
+            max_active=${AGENTX_MAX_ACTIVE:-64}
+            dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-16}
+            dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
+            dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-8192}
+            default_devices=0,1
+            default_server_cpus=0-47
+            topology_extra=(--dep-mixed-prefill-cap "${AGENTX_DEP_MIXED_PREFILL_CAP:-4096}")
+            ;;
+        tep2)
+            topology=tep2 tp_size=2 dp_size=1 ep_size=2 world_size=2
+            max_active=${AGENTX_MAX_ACTIVE:-64}
+            dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-32}
+            dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
+            dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-8192}
+            default_devices=0,1
+            default_server_cpus=0-47
+            topology_extra=(--dep-mixed-prefill-cap "${AGENTX_DEP_MIXED_PREFILL_CAP:-4096}")
+            ;;
         tp4)
-            topology=tp4 tp_size=4 dp_size=1 ep_size=1
-            max_active=64 dep_max_active=64 dep_max_waiting=128
+            topology=tp4 tp_size=4 dp_size=1 ep_size=1 world_size=4
+            max_active=${AGENTX_MAX_ACTIVE:-64}
+            dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-64}
+            dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
+            dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-32768}
+            default_devices=1,4,5,7
+            default_server_cpus=0-17,48-65
             ;;
         tep4)
-            topology=tep4 tp_size=4 dp_size=1 ep_size=4
-            max_active=64 dep_max_active=64 dep_max_waiting=128
+            topology=tep4 tp_size=4 dp_size=1 ep_size=4 world_size=4
+            max_active=${AGENTX_MAX_ACTIVE:-64}
+            dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-64}
+            dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
+            dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-32768}
+            default_devices=1,4,5,7
+            default_server_cpus=0-17,48-65
             ;;
         dep4)
-            topology=dep4 tp_size=1 dp_size=4 ep_size=4
-            max_active=256 dep_max_active=64 dep_max_waiting=128
+            topology=dep4 tp_size=1 dp_size=4 ep_size=4 world_size=4
+            max_active=${AGENTX_MAX_ACTIVE:-320}
+            dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-64}
+            dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
+            dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-32768}
+            default_devices=0,1,2,3
+            default_server_cpus=0-31
+            topology_extra=(--lmcache-dram-gb "${AGENTX_LMCACHE_DRAM_GB:-256}"
+                --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}"
+                --dep-prefill-interval
+                "${SGLANG_DEP_PREFILL_INTERVAL:-${AGENTX_DEP_PREFILL_INTERVAL:-0}}")
+            ;;
+        dep8)
+            topology=dep8 tp_size=1 dp_size=8 ep_size=8 world_size=8
+            max_active=${AGENTX_MAX_ACTIVE:-640}
+            dep_max_active=${AGENTX_DEP_MAX_ACTIVE:-64}
+            dep_max_waiting=${AGENTX_DEP_MAX_WAITING:-128}
+            dep_max_target_rows=${AGENTX_DEP_MAX_TARGET_ROWS:-32768}
+            default_devices=0,1,2,3,4,5,6,7
+            default_server_cpus=0-31,48-79
+            topology_extra=(--lmcache-dram-gb "${AGENTX_LMCACHE_DRAM_GB:-512}"
+                --lmcache-io-threads "${AGENTX_LMCACHE_IO_THREADS:-8}"
+                --dep-prefill-interval
+                "${SGLANG_DEP_PREFILL_INTERVAL:-${AGENTX_DEP_PREFILL_INTERVAL:-0}}")
+            if [[ ! ${AGENTX_ENGRAM_HOST_OFFLOAD:-} =~ ^(1|true|on)$ ]]; then
+                topology_extra+=(--no-engram-host-offload)
+            fi
             ;;
         *)
-            printf 'Unsupported topology %s; expected tp4, tep4, or dep4.\n' "$1" >&2
+            printf 'Unsupported topology %s; expected tp2, tep2, tp4, tep4, dep4, or dep8.\n' \
+                "$1" >&2
             exit 2
             ;;
     esac
+    append_topology_overrides
+}
+
+append_topology_overrides() {
+    if [[ $topology != tep2 && -n ${AGENTX_DEP_MIXED_PREFILL_CAP:-} ]]; then
+        topology_extra+=(--dep-mixed-prefill-cap "$AGENTX_DEP_MIXED_PREFILL_CAP")
+    fi
+    if [[ -n ${AGENTX_DEP_MAX_DECODE_DEBT:-} ]]; then
+        topology_extra+=(--dep-max-decode-debt "$AGENTX_DEP_MAX_DECODE_DEBT")
+    fi
+    if [[ -n ${AGENTX_DEP_MAX_PREFILL_HOLD:-} ]]; then
+        topology_extra+=(--dep-max-prefill-hold "$AGENTX_DEP_MAX_PREFILL_HOLD")
+    fi
+    local prefill_interval=${SGLANG_DEP_PREFILL_INTERVAL:-${AGENTX_DEP_PREFILL_INTERVAL:-}}
+    if [[ $topology != dep4 && $topology != dep8 && -n $prefill_interval ]]; then
+        topology_extra+=(--dep-prefill-interval "$prefill_interval")
+    fi
+    local prefill_flush_cap=${SGLANG_DEP_PREFILL_FLUSH_CAP:-${AGENTX_DEP_PREFILL_FLUSH_CAP:-}}
+    if [[ -n $prefill_flush_cap ]]; then
+        topology_extra+=(--dep-prefill-flush-cap "$prefill_flush_cap")
+    fi
+    if [[ $topology != dep8 && ${AGENTX_ENGRAM_HOST_OFFLOAD:-} =~ ^(0|false|off)$ ]]; then
+        topology_extra+=(--no-engram-host-offload)
+    fi
+    if [[ ${AGENTX_LMCACHE_DISABLE:-} =~ ^(1|true|on)$ ]]; then
+        topology_extra+=(--lmcache-disable)
+    fi
 }
 
 reserve_devices() {
-    local requested=${CUDA_VISIBLE_DEVICES:-1,4,5,7} lock_dir=/tmp/gpu-coord
+    local requested=${CUDA_VISIBLE_DEVICES:-$default_devices} lock_dir=/tmp/gpu-coord
     local device row index uuid name lock fd
     local -a devices uuids=() indexes=()
-    [[ $requested =~ ^[^,[:space:]]+(,[^,[:space:]]+){3}$ ]] || usage
     IFS=, read -r -a devices <<< "$requested"
+    (( ${#devices[@]} == world_size )) || usage
+    for device in "${devices[@]}"; do
+        [[ $device =~ ^[^,[:space:]]+$ ]] || usage
+    done
     for device in "${devices[@]}"; do
         row=$(nvidia-smi --id="$device" --query-gpu=index,uuid,name --format=csv,noheader)
         IFS=, read -r index uuid name <<< "$row"
@@ -105,19 +192,46 @@ serve_native() {
     if [[ -n ${AGENTX_GPU_MEMORY_UTILIZATION:-} ]]; then
         memory_override=(--gpu-memory-utilization "$memory_utilization")
     fi
-    if [[ $topology == dep4 ]]; then
+    if (( dp_size > 1 )); then
         port=$((port + 1))
+    fi
+    local -a extra_flags=("${topology_extra[@]}")
+    local arg has_lmcache_disable=0
+    for arg in "${extra_flags[@]}" "$@"; do
+        if [[ $arg == --lmcache-disable || $arg == --lmcache-disable=1 ||
+              $arg == --lmcache-disable=true || $arg == --lmcache-disable=on ]]; then
+            has_lmcache_disable=1
+            break
+        fi
+    done
+    if (( has_lmcache_disable == 1 )); then
+        local -a filtered=()
+        local skip_next=0
+        for arg in "${extra_flags[@]}"; do
+            if (( skip_next == 1 )); then
+                skip_next=0
+                continue
+            fi
+            if [[ $arg == --lmcache-dram-gb || $arg == --lmcache-io-threads ]]; then
+                skip_next=1
+                continue
+            fi
+            filtered+=("$arg")
+        done
+        extra_flags=("${filtered[@]}")
     fi
     local -a command=(env
         CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
         "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
         --device 0 --port "$port" --tp "$tp_size" --dp "$dp_size" --ep "$ep_size"
         --dep-mtp-steps 5 --max-active "$max_active" --dep-max-active "$dep_max_active"
-        --dep-max-target-rows 32768 --dep-prefix-rewind 140
-        --dep-max-waiting "$dep_max_waiting" "${memory_override[@]}" "$@")
-    if [[ $topology == dep4 ]]; then
+        --dep-max-target-rows "$dep_max_target_rows" --dep-prefix-rewind 140
+        --dep-max-waiting "$dep_max_waiting" "${memory_override[@]}"
+        "${extra_flags[@]}" "$@")
+    if (( dp_size > 1 )); then
         exec taskset --cpu-list "$server_cpus" "$deepseek_host/.pixi/envs/default/bin/python" \
-            -EBsu "$here/llmd_gateway.py" "$native_port" "$deepseek_host" "${command[@]}"
+            -EBsu "$here/llmd_gateway.py" --ranks "$dp_size" "$native_port" "$deepseek_host" \
+            "${command[@]}"
     fi
     command=(taskset --cpu-list "$server_cpus" "${command[@]}")
     record_command server "${command[@]}"
@@ -170,15 +284,16 @@ build_reference_topology_flags() {
     use_router=0
     engram_config='{"cpu_offload":false}'
     kernel_config='{"enable_flashinfer_autotune":true,"sparse_indexer_topk_backend":"deep_select"}'
-    parallel_flags=(--tensor-parallel-size 4)
-    if [[ $topology == tep4 ]]; then
+    parallel_flags=(--tensor-parallel-size "$tp_size")
+    if [[ $topology == tep2 || $topology == tep4 ]]; then
         parallel_flags+=(--enable-expert-parallel --enable-ep-weight-filter)
         kernel_config='{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe",'
         kernel_config+='"sparse_indexer_topk_backend":"deep_select"}'
-    elif [[ $topology == dep4 ]]; then
+    elif (( dp_size > 1 )); then
         engine_port=8100
         use_router=1
-        parallel_flags=(--enable-expert-parallel --data-parallel-size 4 --enable-ep-weight-filter)
+        parallel_flags=(--enable-expert-parallel --data-parallel-size "$dp_size"
+            --enable-ep-weight-filter)
         engram_config='{"cpu_offload":false,"embedding_across_dp":true}'
         kernel_config='{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe",'
         kernel_config+='"sparse_indexer_topk_backend":"deep_select"}'
@@ -253,7 +368,8 @@ serve_reference() {
     if (( use_router == 1 )); then
         local -a router=(setsid taskset --cpu-list "$server_cpus" env -i "${environment[@]}"
             CUDA_VISIBLE_DEVICES= "$venv/bin/vllm-router" --host 127.0.0.1 --port 8000
-            --policy consistent_hash --intra-node-data-parallel-size 4 --worker-urls "$engine_url"
+            --policy consistent_hash --intra-node-data-parallel-size "$dp_size"
+            --worker-urls "$engine_url"
             --worker-startup-timeout-secs 1800)
         record_command router "${router[@]}"
         "${router[@]}" &
@@ -286,6 +402,19 @@ parse_native_args() {
             --port) [[ $# -ge 2 ]] || usage; set_native_port "$2"; shift 2 ;;
             --port=*) set_native_port "${1#*=}"; shift ;;
             --eager|--lmcache-disable|--lmcache-disable=*|--no-engram-host-offload)
+                native_extra+=("$1")
+                shift
+                ;;
+            --lmcache-dram-gb|--lmcache-io-threads|--dep-mixed-prefill-cap|\
+            --dep-max-decode-debt|--dep-max-prefill-hold|\
+            --dep-prefill-interval|--dep-prefill-flush-cap)
+                [[ $# -ge 2 ]] || usage
+                native_extra+=("$1" "$2")
+                shift 2
+                ;;
+            --lmcache-dram-gb=*|--lmcache-io-threads=*|--dep-mixed-prefill-cap=*|\
+            --dep-max-decode-debt=*|--dep-max-prefill-hold=*|\
+            --dep-prefill-interval=*|--dep-prefill-flush-cap=*)
                 native_extra+=("$1")
                 shift
                 ;;
@@ -322,7 +451,7 @@ parse_native_args() {
 parse_reference_args() {
     while (( $# > 0 )); do
         case $1 in
-            tp4|tep4|dep4) requested_topology=$1; shift ;;
+            tp2|tep2|tp4|tep4|dep4|dep8) requested_topology=$1; shift ;;
             --topology) [[ $# -ge 2 ]] || usage; requested_topology=$2; shift 2 ;;
             --topology=*) requested_topology=${1#*=}; shift ;;
             *) usage ;;
@@ -338,9 +467,12 @@ case $mode in
     *) usage ;;
 esac
 configure_topology "$requested_topology"
-if [[ $mode == native-deepseek-v41 && $topology == dep4 ]]; then
-    if (( native_port > 65528 )); then
-        printf 'Native DEP4 requires eight consecutive ports starting at 1..65528.\n' >&2
+if [[ $mode == native-deepseek-v41 ]] && (( dp_size > 1 )); then
+    max_gateway_port=$((65535 - dp_size - 3))
+    port_span=$((dp_size + 4))
+    if (( native_port > max_gateway_port )); then
+        printf 'Native %s requires %d consecutive ports starting at 1..%d.\n' \
+            "${topology^^}" "$port_span" "$max_gateway_port" >&2
         exit 2
     fi
     bash "$here/install-llmd.sh" --check
@@ -353,7 +485,7 @@ fi
 printf 'topology=%s\ntp_size=%s\ndp_size=%s\nep_size=%s\n' \
     "$topology" "$tp_size" "$dp_size" "$ep_size"
 printf 'gpu_memory_utilization=%s\nkv_cache_memory_policy=automatic\n' "$memory_utilization"
-server_cpus=${AGENTX_SERVER_CPUS:-0-17,48-65}
+server_cpus=${AGENTX_SERVER_CPUS:-$default_server_cpus}
 engine_pid= router_pid=
 verify_deepseek_checkpoint
 printf 'checkpoint=%q\nserver_cpus=%s\n' "$(realpath -- "$deepseek_checkpoint")" "$server_cpus"

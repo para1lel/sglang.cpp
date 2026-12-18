@@ -266,12 +266,16 @@ Settings read_settings(const SglangPluginArgsV1& args) {
         }
         apply_setting(k, s, val);
     }
-    const bool dep4 = s.tp_size == 1 && s.dp_size == dep_ranks && s.ep_size == dep_ranks;
-    const bool tp4 = s.tp_size == dep_ranks && s.dp_size == 1 && s.ep_size == 1;
-    const bool tep4 = s.tp_size == dep_ranks && s.dp_size == 1 && s.ep_size == dep_ranks;
-    if (!dep4 && !tp4 && !tep4)
+    const bool tp2 = s.tp_size == 2 && s.dp_size == 1 && s.ep_size == 1;
+    const bool tep2 = s.tp_size == 2 && s.dp_size == 1 && s.ep_size == 2;
+    const bool tp4 = s.tp_size == 4 && s.dp_size == 1 && s.ep_size == 1;
+    const bool tep4 = s.tp_size == 4 && s.dp_size == 1 && s.ep_size == 4;
+    const bool dep4 = s.tp_size == 1 && s.dp_size == 4 && s.ep_size == 4;
+    const bool dep8 = s.tp_size == 1 && s.dp_size == 8 && s.ep_size == 8;
+    if (!tp2 && !tep2 && !tp4 && !tep4 && !dep4 && !dep8)
         throw std::invalid_argument(
-            "DeepSeek-V4.1-Flash requires (tp=1,dp=4,ep=4), (tp=4,dp=1,ep=1), or (tp=4,dp=1,ep=4)");
+            "DeepSeek-V4.1-Flash requires (tp=2,dp=1,ep=1), (tp=2,dp=1,ep=2), "
+            "(tp=4,dp=1,ep=1), (tp=4,dp=1,ep=4), (tp=1,dp=4,ep=4), or (tp=1,dp=8,ep=8)");
     return s;
 }
 const SglangGpuRuntimeV2& gpu_api(SglangCapabilityV1 cap) {
@@ -285,11 +289,13 @@ const SglangGpuRuntimeV2& gpu_api(SglangCapabilityV1 cap) {
         throw std::invalid_argument("Incompatible DeepSeek GPU runtime capability");
     return *api;
 }
-std::array<int, dep_ranks> placement(const SglangGpuCommV2& comm, void* ctx, const Settings& cfg) {
-    std::array<int, dep_ranks> devs{};
+std::vector<int> placement(const SglangGpuCommV2& comm, void* ctx, const Settings& cfg) {
+    static_assert(max_ranks == SGLANG_MODEL_DEP_RANKS_V2);
+    const int32_t world = cfg.tp_size * cfg.dp_size;
+    std::vector<int> devs(static_cast<sz>(world));
     Err err{};
     const int32_t kind = cfg.tp_size > 1 ? SGLANG_GPU_COMM_TP : SGLANG_GPU_COMM_DEP;
-    if (comm.place(ctx, kind, cfg.device, dep_ranks, devs.data(), &err) != 0)
+    if (comm.place(ctx, kind, cfg.device, world, devs.data(), &err) != 0)
         throw std::runtime_error(err.message);
     return enable_mega_moe_peers(devs), devs;
 }
@@ -478,8 +484,11 @@ std::string format_backend_json(const Runtime& rt) {
     quoted.clear();
     json::append_quoted(quoted, offload.backing);
     o << std::boolalpha << R"(,"engram_offload":{"enabled":)" << offload.enabled << R"(,"backing":)"
-      << quoted << R"(,"numa_node":)" << offload.numa_node << R"(,"host_bytes":)"
-      << offload.host_bytes << R"(,"huge_pages":)" << offload.huge_pages;
+      << quoted << R"(,"numa_node":)" << offload.numa_node << R"(,"numa_copies":)"
+      << offload.numa_copies << R"(,"numa_nodes":[)";
+    for (int i = 0; i < offload.numa_copies; ++i)
+        o << (i != 0 ? "," : "") << offload.numa_nodes[i];
+    o << R"(],"host_bytes":)" << offload.host_bytes << R"(,"huge_pages":)" << offload.huge_pages;
     quoted.clear();
     json::append_quoted(quoted, offload.huge_page_evidence);
     o << R"(,"huge_page_evidence":)" << quoted << R"(,"vmm_alignment_bytes":)"
@@ -491,7 +500,7 @@ std::string format_devices_json(Runtime& rt) {
     const std::scoped_lock lock(rt.session_mutex);
     std::ostringstream o;
     o << '[';
-    for (int r = 0; r < dep_ranks; ++r) {
+    for (sz r = 0; r < rt.devices.size(); ++r) {
         const int ord = rt.devices[r];
         const DeviceGuard g(ord);
         sz fb = 0;
@@ -756,7 +765,7 @@ struct OpsBindGuard {
     OpsBindGuard& operator=(OpsBindGuard&&) = delete;
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
-                         " [--tp 1|4] [--dp 1|4] [--ep 1|4] [--dep-mtp-steps 0|5]"
+                         " [--tp 1|2|4] [--dp 1|4|8] [--ep 1|2|4|8] [--dep-mtp-steps 0|5]"
                          " [--engram-host-offload [BOOL] | --engram-host-offload=BOOL"
                          " | --no-engram-host-offload]"
                          " (BOOL: true|false|1|0|on|off, default on)\n";

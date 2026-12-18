@@ -2,8 +2,15 @@ from __future__ import annotations
 
 CHART_JS = """
 const SVG_NS = "http://www.w3.org/2000/svg";
-const RANK_COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#fb7185", "#2dd4bf"];
+const RANK_COLORS = [
+  "#38bdf8", "#a78bfa", "#34d399", "#fbbf24",
+  "#fb7185", "#2dd4bf", "#f97316", "#60a5fa"
+];
 const CFG_COLORS = ["#f0a320", "#38bdf8", "#a855f7", "#22c55e", "#f97316", "#ec4899"];
+
+function cacheTierLabel(run) {
+  return run && run.lmcache_enabled ? "HBM + LMCache" : "HBM";
+}
 
 function fmtNum(v, digits = 1) {
   if (v === null || v === undefined || !Number.isFinite(v)) return "-";
@@ -353,9 +360,10 @@ function renderStackedArea(host, ps, cfg) {
     cross.setAttribute("x1", sx(ps.t[idx]));
     cross.setAttribute("x2", sx(ps.t[idx]));
     cross.setAttribute("opacity", "1");
+    const hitLabel = cfg.hitLabel || "cache hit (HBM)";
     showTip(evt, fmtTime(ps.t[idx]), [
       { color: "#f97316", label: "compute (miss)", value: fmtPct(ps.miss_pct[idx]) },
-      { color: "#3b82f6", label: "cache hit (HBM)", value: fmtPct(ps.hit_pct[idx]) }
+      { color: "#3b82f6", label: hitLabel, value: fmtPct(ps.hit_pct[idx]) }
     ]);
   });
   overlay.addEventListener("mouseleave", () => {
@@ -563,7 +571,8 @@ function drawSingleChart(chartId, run, stageData, state, host, legendEl, dims = 
   }
   if (chartId === "c7") {
     const pf = stageData.prefix_hit_interval;
-    const hitLbl = "芯片\\uff08HBM\\uff0c50 点均值\\uff09";
+    const tier = cacheTierLabel(run);
+    const hitLbl = `芯片\\uff08${tier}\\uff0c50 点均值\\uff09`;
     renderLegend(legendEl, [
       { label: hitLbl, color: "#a855f7" },
       { label: "采样区间原始值", color: "#c084fc", kind: "dot" }
@@ -608,11 +617,12 @@ function drawSingleChart(chartId, run, stageData, state, host, legendEl, dims = 
     return;
   }
   if (chartId === "c9") {
+    const hitLabel = `cache hit (${cacheTierLabel(run)})`;
     renderLegend(legendEl, [
       { label: "compute (miss)", color: "#f97316", kind: "box" },
-      { label: "cache hit (HBM)", color: "#3b82f6", kind: "box" }
+      { label: hitLabel, color: "#3b82f6", kind: "box" }
     ]);
-    renderStackedArea(host, stageData.prompt_source, { width: w, height: h });
+    renderStackedArea(host, stageData.prompt_source, { width: w, height: h, hitLabel });
     return;
   }
   if (chartId === "c10") {
@@ -685,8 +695,15 @@ function drawAggregateChart(aggId, runs, stageKey, host, legendEl, dims = {}) {
     return;
   }
   if (aggId === "a4") {
+    const anyLm = activeRuns.some((r) => r.lmcache_enabled);
+    const allLm = activeRuns.every((r) => r.lmcache_enabled);
+    const actualLbl = allLm
+      ? "\\u5b9e\\u9645 HBM + LMCache \\u547d\\u4e2d\\u7387"
+      : anyLm
+        ? "\\u5b9e\\u9645 Prefix \\u547d\\u4e2d\\u7387"
+        : "\\u5b9e\\u9645 HBM \\u547d\\u4e2d\\u7387";
     const metrics = [
-      { key: "actual", label: "\\u5b9e\\u9645 HBM \\u547d\\u4e2d\\u7387", color: "#a855f7" },
+      { key: "actual", label: actualLbl, color: "#a855f7" },
       { key: "theo", label: "\\u7406\\u8bba\\u4e0a\\u9650\\u547d\\u4e2d\\u7387", color: "#38bdf8" }
     ];
     renderLegend(legendEl, metrics.map((m) => ({ label: m.label, color: m.color, kind: "box" })));

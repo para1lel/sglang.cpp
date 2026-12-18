@@ -17,6 +17,7 @@ target("sglang_ops_deepseek_v41_kernels")
     set_values("cuda.rdc", false)
     add_cugencodes("sm_100a")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
+                "-DCUTLASS_ENABLE_GDC_FOR_SM100",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_files("src/**.cu")
 target_end()

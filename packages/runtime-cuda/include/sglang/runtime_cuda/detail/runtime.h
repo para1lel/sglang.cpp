@@ -27,16 +27,20 @@ inline constexpr int kDepRanks = SGLANG_GPU_DEP_MAX_RANKS;
 inline constexpr int kInvalidArgument = -2;
 inline constexpr int kRuntimeError = -1;
 inline constexpr std::size_t kTokenDim = 5120;
-inline constexpr std::size_t kOneshotMaxBytes = 1024ULL * 1024;
-inline constexpr std::size_t kTwoshotRows = 80;
+inline constexpr std::size_t kRnMaxRows = 80;
+inline constexpr std::size_t kTp2OneshotRows = 144;
+inline constexpr std::size_t kTp2TwoshotRows = 384;
+inline constexpr std::size_t kTp2TwoshotMaxRows = 8192;
 inline constexpr std::size_t kTp4OneshotRows = 64;
 inline constexpr std::size_t kTp4TwoshotRows = 384;
 inline constexpr std::size_t kElementSize = sizeof(__nv_bfloat16);
 inline constexpr std::size_t kSignalPad = 2048;
 inline constexpr std::size_t kNumLamportBuffers = 3;
 inline constexpr std::size_t kBufferAlignment = 32;
-inline constexpr std::size_t kTwoshotCount = kTwoshotRows * kTokenDim;
-inline constexpr std::size_t kTwoshotBufferBytes = 2 * kTwoshotCount * kElementSize;
+inline constexpr std::size_t kRnMaxBufferBytes = 2 * kRnMaxRows * kTokenDim * kElementSize;
+inline constexpr std::size_t kTp2WorkspaceMinBytes = 12ULL * 1024 * 1024;
+inline constexpr std::size_t kTp2OneshotBufferBytes = kTp2OneshotRows * kTokenDim * kElementSize;
+inline constexpr std::size_t kTp2TwoshotBufferBytes = kTp2TwoshotRows * kTokenDim * kElementSize;
 inline constexpr std::size_t kTp4WorkspaceMinBytes = 24ULL * 1024 * 1024;
 inline constexpr std::size_t kTp4OneshotBufferBytes =
     kTp4OneshotRows * kMaxTpRanks * kTokenDim * kElementSize;
@@ -78,8 +82,9 @@ std::size_t round_up(std::size_t v, std::size_t a);
 std::vector<int> validate_devices(const int* devs, std::size_t n, const char* label);
 void destroy_comms(const int* devs, ncclComm_t* comms, std::size_t n, bool abort_comm,
                    bool sync_before) noexcept;
-void dep_exchange_comms(const int* devs, const ncclComm_t* comms, bool& failed,
-                        const SglangGpuDepRankExchangeV2* ranks, std::size_t rank_count);
+void dep_exchange_comms(const int* devs, const ncclComm_t* comms, std::size_t group_ranks,
+                        bool& failed, const SglangGpuDepRankExchangeV2* ranks,
+                        std::size_t rank_count);
 
 struct CallerDevice {
     CallerDevice() noexcept;
@@ -177,6 +182,7 @@ struct DepGroup {
     void close() noexcept;
 
     bool failed = false;
+    std::size_t num_ranks = 0;
     std::array<int, kDepRanks> devices{};
     std::array<ncclComm_t, kDepRanks> comms{};
 };

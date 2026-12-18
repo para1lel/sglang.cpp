@@ -15,13 +15,22 @@ from urllib.request import ProxyHandler, build_opener
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-RANKS = range(4)
-PROXY_CPUS = 2
+PROXY_CPUS = 4
+DEP8_RANKS = 8
+DEP8_PROXY_CPUS = 4
 CPU_ROOT = Path("/sys/devices/system/cpu")
 MAX_PORT = 65535
 DEFAULT_FRACTION = 0.92
-DEFAULT_CONCURRENCY = 64
-TOPOLOGIES = ("tp4", "tep4", "dep4")
+DEFAULT_CONCURRENCY = 256
+TOPOLOGY_SHAPES: dict[str, tuple[int, int, int]] = {
+    "tp2": (2, 1, 1),
+    "tep2": (2, 1, 2),
+    "tp4": (4, 1, 1),
+    "tep4": (4, 1, 4),
+    "dep4": (1, 4, 4),
+    "dep8": (1, 8, 8),
+}
+TOPOLOGIES = tuple(TOPOLOGY_SHAPES)
 MODEL = "DeepSeek-V4.1-Flash"
 CONTEXT = 1_048_576
 T = TypeVar("T")
@@ -71,17 +80,20 @@ def request(url: str, path: str) -> str:
         return response.read().decode()
 
 
-def resolve_topology(log: str, requested: str | None) -> tuple[str, int]:
+def resolve_topology(log: str, requested: str | None) -> tuple[str, int, int]:
     logged_topology = optional_field(log, "topology")
     topology = requested or logged_topology or "dep4"
-    require(topology in TOPOLOGIES, f"Unsupported topology {topology}")
+    require(topology in TOPOLOGY_SHAPES, f"Unsupported topology {topology}")
     if requested and logged_topology:
         require(requested == logged_topology, "Requested topology differs from launch log")
-    expected_dp = 4 if topology == "dep4" else 1
+    expected_tp, expected_dp, _ = TOPOLOGY_SHAPES[topology]
     logged_dp = optional_field(log, "dp_size")
     if logged_dp is not None:
         require(int(logged_dp) == expected_dp, "Launch log dp_size disagrees with topology")
-    return topology, expected_dp
+    logged_tp = optional_field(log, "tp_size")
+    if logged_tp is not None:
+        require(int(logged_tp) == expected_tp, "Launch log tp_size disagrees with topology")
+    return topology, expected_dp, expected_tp * expected_dp
 
 
 def _process(log: str, name: str, launcher: int, cpus: list[int]) -> dict[str, Any]:
@@ -133,22 +145,23 @@ def _core_groups(cpus: list[int]) -> list[list[int]]:
     return list(groups.values())
 
 
-def _processes(log: str, launcher: int) -> dict[str, dict[str, Any]]:
+def _processes(log: str, launcher: int, dp_size: int) -> dict[str, dict[str, Any]]:
     cpus = sorted(os.sched_getaffinity(launcher))
-    reserved = 2 * PROXY_CPUS
+    per_proxy = DEP8_PROXY_CPUS if dp_size >= DEP8_RANKS else PROXY_CPUS
+    reserved = 2 * per_proxy
     try:
         cores = _core_groups(cpus)
     except (OSError, ValueError):
         sharing = "topology_unavailable"
     else:
-        sharing = "insufficient_cores" if len(cores) < len(RANKS) + reserved else None
+        sharing = "insufficient_cores" if len(cores) < dp_size + reserved else None
     require(optional_field(log, "cpu_sharing") == sharing, "Unexpected gateway CPU sharing")
     if sharing:
         return {name: _process(log, name, launcher, cpus) for name in ("native", "envoy", "epp")}
     allocations = {
         "native": cores[:-reserved],
-        "envoy": cores[-reserved:-PROXY_CPUS],
-        "epp": cores[-PROXY_CPUS:],
+        "envoy": cores[-reserved:-per_proxy],
+        "epp": cores[-per_proxy:],
     }
     return {
         name: _process(log, name, launcher, sorted(cpu for core in group for cpu in core))
@@ -218,7 +231,7 @@ def _picker(log: str, runtime: Path, pid: int, port: int) -> None:
     )
 
 
-def _gateway(log: str, url: str, command: list[str]) -> dict[str, Any]:
+def _gateway(log: str, url: str, command: list[str], dp_size: int) -> dict[str, Any]:
     gateway = int(unique_field(log, "gateway_port"))
     backend = int(unique_field(log, "backend_port"))
     epp = int(unique_field(log, "epp_port"))
@@ -227,23 +240,23 @@ def _gateway(log: str, url: str, command: list[str]) -> dict[str, Any]:
     require(
         unique_field(log, "gateway_ready") == "1"
         and url == unique_field(log, "server_ready") == f"http://127.0.0.1:{gateway}",
-        "Native DEP4 replay requires the ready llm-d gateway URL",
+        f"Native DEP{dp_size} replay requires the ready llm-d gateway URL",
     )
     require(
         0 < gateway < metrics <= MAX_PORT
         and backend == gateway + 1
-        and epp == backend + len(RANKS)
+        and epp == backend + dp_size
         and health == epp + 1
         and metrics == epp + 2
         and command[command.index("--port") + 1] == str(backend),
-        "Inconsistent native DEP4 gateway, backend or EPP ports",
+        f"Inconsistent native DEP{dp_size} gateway, backend or EPP ports",
     )
     runtime = Path(unique_field(log, "gateway_runtime"))
     logs = Path(unique_field(log, "gateway_logs"))
     require(runtime.is_absolute() and (runtime / "admin.sock").is_socket(), "Missing Envoy admin")
     require(logs.is_absolute() and logs.is_dir(), "Missing gateway log directory")
     launcher = int(unique_field(log, "gateway_pid"))
-    processes = _processes(log, launcher)
+    processes = _processes(log, launcher, dp_size)
     native = processes["native"]["pid"]
     require(
         command[command.index("--plugin-manifest") - 1 :] == _argv(native),
@@ -282,13 +295,16 @@ def _native_launch(log: str, url: str, dp_size: int) -> dict[str, Any]:
     )
     require(command[command.index("--dp") + 1] == str(dp_size), "Unexpected native DP size")
     if dp_size > 1:
-        return {"gateway": _gateway(log, url, command)}
+        return {"gateway": _gateway(log, url, command, dp_size)}
     port = command[command.index("--port") + 1]
     require(url == f"http://127.0.0.1:{port}", "Replay URL differs from the native launch")
     return {}
 
 
-def native_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dict[str, Any]]:
+def native_memory(
+    log: str, url: str, fraction: float, dp_size: int, world_size: int
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    expected_ranks = range(world_size)
     request(url, "/ready")
     info = json.loads(request(url, "/server_info"))
     require(info["dp_size"] == dp_size, "Native live DP size differs from launch")
@@ -301,13 +317,13 @@ def native_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dic
             (int(rank), {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", plan)})
             for rank, plan in NATIVE_PLAN.findall(log)
         ),
-        RANKS,
+        expected_ranks,
         "Expected one native cache plan per rank",
     )
     pools = info["device_memory_pools"]
     page_bytes = int(info["dep_page_bytes"])
     page_count = int(info["dep_cache_pages_per_rank"])
-    require(len(pools) == len(RANKS) and page_bytes > 0 and page_count > 0, "Invalid native cache")
+    require(len(pools) == world_size and page_bytes > 0 and page_count > 0, "Invalid native cache")
     for rank, pool in enumerate(pools):
         plan = plans[rank]
         require(
@@ -326,10 +342,18 @@ def native_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dic
             f"Native rank {rank} cache plan disagrees with the live memory budget",
         )
         plan["device"] = pool["device"]
-    return [plans[rank] for rank in RANKS]
+    extra: dict[str, Any] = {
+        "lmcache_enabled": bool((info.get("lmcache") or {}).get("enabled", False)),
+    }
+    if "engram_offload" in info:
+        extra["engram_offload"] = info["engram_offload"]
+    return [plans[rank] for rank in expected_ranks], extra
 
 
-def vllm_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dict[str, Any]]:
+def vllm_memory(
+    log: str, url: str, fraction: float, dp_size: int, world_size: int
+) -> list[dict[str, Any]]:
+    expected_ranks = range(world_size)
     command = shlex.split(unique_field(log, "engine"))
     require(url == unique_field(log, "server_ready"), "Replay URL differs from the vLLM server")
     require(
@@ -350,17 +374,17 @@ def vllm_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dict[
     )
     plans = by_expected_ranks(
         ((int(rank), (int(count), float(gib))) for rank, count, gib in VLLM_FIT.findall(log)),
-        RANKS,
+        expected_ranks,
         "Expected one measured vLLM memory budget per rank",
     )
     committed = by_expected_ranks(
         ((int(rank), (int(count), float(gib))) for rank, count, gib in VLLM_COMMIT.findall(log)),
-        RANKS,
+        expected_ranks,
         "Expected one committed vLLM cache per rank",
     )
     result = []
-    for rank in RANKS:
-        config = settings[rank if dp_size == len(RANKS) else 0]
+    for rank in expected_ranks:
+        config = settings[rank if dp_size == world_size else 0]
         require(
             float(config["gpu_memory_utilization"]) == fraction
             and config["kv_cache_memory_bytes"] == "None"
@@ -397,7 +421,7 @@ def capture(
 ) -> dict[str, Any]:
     source = path.read_bytes()
     log = source.decode(errors="replace")
-    topology, dp_size = resolve_topology(log, requested_topology)
+    topology, dp_size, world_size = resolve_topology(log, requested_topology)
     fraction = float(unique_field(log, "gpu_memory_utilization"))
     require(0 < fraction <= 1, "Expected a memory fraction in (0, 1]")
     require(concurrency > 0, "Expected a positive concurrency")
@@ -406,7 +430,10 @@ def capture(
         "Expected an automatic-memory AgentX launch",
     )
     uuids = unique_field(log, "gpu_uuids_in_rank_order").split(",")
-    require(len(set(uuids)) == len(RANKS) == len(uuids), "Expected four distinct GPU UUIDs")
+    require(
+        len(set(uuids)) == world_size == len(uuids),
+        f"Expected {world_size} distinct GPU UUIDs",
+    )
     native = log.startswith("server=") or "\nserver=" in log
     launch = _native_launch(log, url, dp_size) if native else {}
     models = json.loads(request(url, "/v1/models"))["data"]
@@ -414,11 +441,11 @@ def capture(
         any(model["id"] == MODEL and model.get("max_model_len") == CONTEXT for model in models),
         "Expected the pinned DeepSeek model and context length",
     )
-    ranks = (
-        native_memory(log, url, fraction, dp_size)
-        if native
-        else vllm_memory(log, url, fraction, dp_size)
-    )
+    extra: dict[str, Any] = {}
+    if native:
+        ranks, extra = native_memory(log, url, fraction, dp_size, world_size)
+    else:
+        ranks = vllm_memory(log, url, fraction, dp_size, world_size)
     for rank, values in enumerate(ranks):
         values.update(rank=rank, gpu_uuid=uuids[rank])
     suffix = "auto-092" if fraction == DEFAULT_FRACTION else "custom"
@@ -427,11 +454,13 @@ def capture(
         **launch,
         "topology": topology,
         "dp_size": dp_size,
+        "world_size": world_size,
         "concurrency": concurrency,
         "benchmark": f"agentx-{topology}-c{concurrency}-{suffix}",
         "url": url,
         "gpu_memory_utilization": fraction,
         "kv_cache_memory_policy": "automatic",
+        **extra,
         "startup_log": str(path.resolve()),
         "startup_log_sha256": hashlib.sha256(source).hexdigest(),
         "startup_log_bytes": len(source),

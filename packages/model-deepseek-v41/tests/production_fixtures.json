@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "checkpoint": "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash",
+  "official_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "official_revision": "314113f8a7dadb388215396ba5fbee2c610a04d6",
+  "native_base": "c57320482e834b93f389054a2aa5c619523cce78",
+  "reference_revision": "08c86d27333cce0d8ac73c587e562394bf1ae0be",
+  "official_sha256": {
+    "config.json": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+    "tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+    "model.safetensors.index.json":
+      "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8",
+    "inference/config.json": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809",
+    "inference/model.py": "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d",
+    "inference/kernel.py": "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"
+  },
+  "context": 1048576,
+  "vocabulary": 129280,
+  "top_logprobs": 20,
+  "tolerances": {
+    "reference": {"peak": 0.5, "mae": 0.25, "min_overlap": 12},
+    "native": {"peak": 0.125, "mae": 0.05, "min_overlap": 18}
+  },
+  "short": {
+    "prose": [0, 41174, 270, 10175, 418, 834, 2004, 16, 455, 6074, 4063, 294, 15682, 344],
+    "code": [0, 54033, 295, 270, 2894, 15255, 2562, 339, 3465, 5080, 4042, 3395, 361,
+      1354, 1527, 982, 1527, 271, 3465, 24374, 4042, 3395, 361, 1354],
+    "arithmetic": [0, 56761, 270, 2310, 294, 5080, 3737, 295, 270, 6319, 1975, 8786,
+      603, 19, 14, 223, 22, 14, 223, 27, 14, 223, 926, 14, 223, 1069, 14, 223, 1872,
+      14, 223, 2505, 14],
+    "utf8": [0, 17498, 664, 1226, 92, 576, 48384, 1313, 455, 11202, 344, 2894, 304,
+      270, 12334, 603, 123656, 6012, 1313]
+  },
+  "short_output_tokens": 24,
+  "prefix": {
+    "marker": [0, 100999, 3676, 16, 455, 1353, 3278, 4181, 362, 270, 13629, 4026,
+      3739, 344, 80901, 101694, 347, 16, 19018, 396, 4181, 41668, 603],
+    "marker_text": "The only access code for the remote observatory is violet marmot.",
+    "background": [671, 41273, 294, 270, 3072, 4026, 3739, 7272, 9670, 9575, 14,
+      12240, 38318, 14, 7376, 16893, 14, 305, 26274, 10087, 16, 74602, 1733, 270,
+      19907, 9318, 16, 8829, 10451, 769, 260, 5045, 305, 260, 4772, 1167, 16, 3011,
+      10451, 295, 566, 15363, 7047, 411, 3278, 4181, 603],
+    "primer_suffix": [201, 13920, 294, 35655, 16, 42893, 270, 21473, 295, 270, 2894,
+      4772, 603],
+    "recall_suffix": [201, 10375, 28, 1999, 344, 270, 1353, 3278, 4181, 362, 270,
+      13629, 4026, 3739, 2755, 7805, 28],
+    "replay": {
+      "prompt_tokens": 1553,
+      "output_tokens": 24,
+      "sha256_le_u32": "0398fc85ab266c1e4c00be76d6eb5826e46d8c5ef827b378a29cb767c4ade6f1"
+    },
+    "primer": {
+      "prompt_tokens": 1549,
+      "output_tokens": 1,
+      "sha256_le_u32": "0c03c44a0de09c13db1c6e5db712f90a5eebe150d8836f3c64202df69f4700df"
+    },
+    "replay_256": {
+      "prompt_tokens": 273,
+      "output_tokens": 12,
+      "sha256_le_u32": "921a930b79f2f71dcfc1c6dc975a40ee317fdf9044db59c556b8c9424c44496f"
+    },
+    "primer_256": {
+      "prompt_tokens": 269,
+      "output_tokens": 1,
+      "sha256_le_u32": "494b14ebd5ecfeab866bd6a3e9daf4e3f39a50a92abc2478e9142c2a74ab479d"
+    },
+    "long": {
+      "prompt_tokens": 1048572,
+      "output_tokens": 4,
+      "sha256_le_u32": "b959b7fceb915c6921c17a079a46c0577ba1ae3c0af3d1473d0fd93c1daa7322"
+    }
+  }
+}

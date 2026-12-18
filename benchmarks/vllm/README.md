@@ -6,7 +6,7 @@ Provision the Qwen benchmark vLLM environment from the repository root. The [Qwe
 bash benchmarks/vllm/setup.sh
 ```
 
-`benchmarks/vllm/setup.sh` provisions `/data1/shared/dongwu.chen/environments/vllm-81a8cb063e62` (detached source checkout + CPython 3.12 venv) using host `git`, `curl`, `jq`, `flock`, and `uv` via proxy `http://127.0.0.1:7890` (overridable by standard proxy env vars). It verifies wheel digests from `constraints.txt` and `wheel.sha256`, and records installed versions and shared-object hashes in `freeze.txt` and `native.sha256`.
+`benchmarks/vllm/setup.sh` provisions `/data1/shared/dongwu.chen/environments/vllm-81a8cb063e62` (detached source checkout + CPython 3.12 venv) using host `git`, `curl`, `jq`, `flock`, and `uv` via proxy `http://127.0.0.1:12233` (overridable by standard proxy env vars). It verifies wheel digests from `constraints.txt` and `wheel.sha256`, and records installed versions and shared-object hashes in `freeze.txt` and `native.sha256`.
 
 | Component | Identity |
 | --- | --- |

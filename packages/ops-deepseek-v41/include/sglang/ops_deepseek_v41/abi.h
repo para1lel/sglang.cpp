@@ -6,7 +6,9 @@
 #include <stdint.h>
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.deepseek_v41"
 #define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
-#define SGLANG_OPS_DEEPSEEK_V41_ABI_V3 UINT32_C(3)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V4 UINT32_C(4)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V5 UINT32_C(5)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V6 UINT32_C(6)
 #ifdef __cplusplus
     #define SGLANG_OPS_DS_VOID
 #else
@@ -25,6 +27,7 @@ typedef struct SglangOpsDeepSeekIndexPlanV1 SglangOpsDeepSeekIndexPlanV1;
 typedef struct SglangOpsDeepSeekBf16ProjectionV1 SglangOpsDeepSeekBf16ProjectionV1;
 typedef struct SglangOpsDeepSeekWideProjV1 SglangOpsDeepSeekWideProjV1;
 typedef struct SglangOpsDeepSeekMhcShiftedV1 SglangOpsDeepSeekMhcShiftedV1;
+typedef struct SglangOpsDeepSeekMhcFp8OutV1 SglangOpsDeepSeekMhcFp8OutV1;
 typedef struct SglangOpsDeepSeekArPeersV1 SglangOpsDeepSeekArPeersV1;
 typedef struct SglangOpsDeepSeekOrdinarySampleV1 SglangOpsDeepSeekOrdinarySampleV1;
 typedef struct SglangOpsDeepSeekOrdinarySamplingV1 SglangOpsDeepSeekOrdinarySamplingV1;
@@ -78,7 +81,7 @@ typedef struct SglangOpsDeepSeekKvGatherV1 SglangOpsDeepSeekKvGatherV1;
 typedef struct SglangOpsDeepSeekKvScatterV1 SglangOpsDeepSeekKvScatterV1;
 typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #endif
-#define SGLANG_OPS_DEEPSEEK_DEP_RANKS INT32_C(4)
+#define SGLANG_OPS_DEEPSEEK_DEP_RANKS INT32_C(8)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_LOOKBACKS INT32_C(4)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_COLUMNS INT32_C(24)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_ROW_U64 INT32_C(32)
@@ -87,6 +90,7 @@ typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #define SGLANG_OPS_DEEPSEEK_KV_OWNERS INT32_C(4)
 #define SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES UINT32_C(64)
 #define SGLANG_OPS_DEEPSEEK_KV_PAGE_BYTES UINT32_C(227840)
+#define SGLANG_OPS_DEEPSEEK_UNIQUE_TOK_BYTES UINT32_C(36)
 struct SglangOpsDeepSeekGemmCacheV1;
 struct SglangOpsDeepSeekMatrixV1 {
     const void* data;
@@ -214,9 +218,16 @@ struct SglangOpsDeepSeekMhcShiftedV1 {
     void* post_out;
     int32_t rows;
 };
+struct SglangOpsDeepSeekMhcFp8OutV1 {
+    uint8_t* values;
+    uint8_t* row_scales;
+    uint8_t* swizzled_scales;
+    const int32_t* req_rows;
+};
 struct SglangOpsDeepSeekArPeersV1 {
     uint64_t uc_ptrs[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     void* flags[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t num_ranks;
     int32_t rank;
     uint32_t buffer_size_bytes;
 };
@@ -241,6 +252,7 @@ struct SglangOpsDeepSeekEngramHashLayoutV1 {
     uint64_t multipliers[SGLANG_OPS_DEEPSEEK_ENGRAM_LOOKBACKS];
     SglangOpsDeepSeekEngramHashColumnV1 columns[SGLANG_OPS_DEEPSEEK_ENGRAM_COLUMNS];
     uint32_t shard_end[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t num_shards;
 };
 struct SglangOpsDeepSeekEngramPackedRowV1 {
     uint64_t values[SGLANG_OPS_DEEPSEEK_ENGRAM_ROW_U64];
@@ -311,20 +323,26 @@ struct SglangOpsDeepSeekRankArenaV1 {
     void* cutlass_ws;
     size_t cutlass_ws_bytes;
     size_t total_bytes;
+    void* unique_toks;
+    uint32_t* total_unique;
 };
 struct SglangOpsDeepSeekPeerTableV1 {
     const uint8_t* x_fp8[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const uint8_t* x_sf[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const int32_t* topk_idx[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    const float* topk_w[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     void* combine_buf[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     uint64_t* barrier_flags[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const int32_t* staged_rows[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t ep_ranks;
 };
 struct SglangOpsDeepSeekRoutedGemmOpV1 {
     int32_t m;
     int32_t max_n;
     int32_t k;
     int32_t experts;
+    int32_t global_experts;
+    int32_t top_k;
     int32_t device;
     int32_t sm_count;
     int32_t use_2sm;
@@ -377,6 +395,8 @@ struct SglangOpsDeepSeekDispatchConfigV1 {
 struct SglangOpsDeepSeekScatterConfigV1 {
     int32_t top_k;
     int32_t small_batch;
+    int32_t dedup_ep_ranks;
+    int32_t self;
 };
 struct SglangOpsDeepSeekCombineConfigV1 {
     int32_t out_offset;
@@ -384,6 +404,7 @@ struct SglangOpsDeepSeekCombineConfigV1 {
     int32_t expert_begin;
     int32_t expert_end;
     int32_t dynamic_rows;
+    int32_t dedup_ep_ranks;
 };
 struct SglangOpsDeepSeekGateLaunchV1 {
     const void* input;
@@ -493,6 +514,7 @@ struct SglangOpsDeepSeekVisionBoundsV1 {
 };
 struct SglangOpsDeepSeekVocabShardsV1 {
     const void* ptr[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t num_shards;
 };
 struct SglangOpsDeepSeekKvPageIds {
     uint32_t ids[SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES];
@@ -623,6 +645,9 @@ struct SglangOpsDeepSeekMhcV1 {
     int32_t (*mhc_shifted_supported)(int32_t rows);
     cudaError_t (*mhc_launch_shifted)(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
                                       cudaStream_t s);
+    cudaError_t (*mhc_launch_shifted_fp8)(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                          const SglangOpsDeepSeekMhcFp8OutV1* fp8,
+                                          int32_t with_post, cudaStream_t s);
     int32_t (*mhc_ar_shifted_supported)(int32_t rows);
     cudaError_t (*mhc_launch_ar_shifted)(const SglangOpsDeepSeekMhcShiftedV1* req,
                                          const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s);

@@ -107,6 +107,7 @@ struct DeviceEvent {
 struct GpuXferChannel {
     int dev = 0;
     std::mutex enqueue_mu;
+    std::mutex ready_mu;
     DeviceStream xfer_stream;
     DeviceEvent compute_done;
     DeviceBuffer dev_flat;
@@ -123,20 +124,20 @@ struct StagingSlot {
     bool submitting = false;
     bool in_flight = false;
     int32_t active_gpus = 0;
-    std::array<int32_t, dep_ranks> active_gpu_idx{};
+    std::array<int32_t, max_ranks> active_gpu_idx{};
     PinnedHostBuffer host_pages;
-    std::array<DeviceEvent, dep_ranks> xfer_done;
+    std::array<DeviceEvent, max_ranks> xfer_done;
 };
 struct SubmitResult {
     int32_t active_gpus = 0;
-    std::array<int32_t, dep_ranks> gpu_idx{};
+    std::array<int32_t, max_ranks> gpu_idx{};
 };
 struct WaitSnapshot {
     uint64_t handle = 0;
     uint64_t generation = 0;
     int32_t active_gpus = 0;
-    std::array<int, dep_ranks> devs{};
-    std::array<cudaEvent_t, dep_ranks> events{};
+    std::array<int, max_ranks> devs{};
+    std::array<cudaEvent_t, max_ranks> events{};
     bool in_flight = false;
 };
 bool check_page_ids(std::span<const uint32_t> page_ids, int32_t page_capacity) noexcept {
@@ -145,7 +146,7 @@ bool check_page_ids(std::span<const uint32_t> page_ids, int32_t page_capacity) n
     const auto cap = static_cast<uint32_t>(page_capacity);
     return std::ranges::all_of(page_ids, [cap](uint32_t id) { return id < cap; });
 }
-bool query_snapshot_once(const WaitSnapshot& snap, std::array<bool, dep_ranks>& done) {
+bool query_snapshot_once(const WaitSnapshot& snap, std::array<bool, max_ranks>& done) {
     bool all_done = true;
     for (int32_t i = 0; i < snap.active_gpus; ++i) {
         if (done[i])
@@ -170,7 +171,7 @@ bool wait_snapshot_events(const WaitSnapshot& snap, int64_t timeout_ns) {
         return true;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
-    std::array<bool, dep_ranks> done{};
+    std::array<bool, max_ranks> done{};
     for (;;) {
         if (query_snapshot_once(snap, done))
             return true;
@@ -186,16 +187,22 @@ bool wait_snapshot_events(const WaitSnapshot& snap, int64_t timeout_ns) {
 }
 struct KvTransferImpl {
     TargetState& target;
-    int32_t dp_ranks = dep_ranks;
+    int32_t dp_ranks = 0;
+    int32_t world = 0;
     bool tp_replicated = false;
-    std::array<std::unique_ptr<GpuXferChannel>, dep_ranks> channels;
+    std::array<std::unique_ptr<GpuXferChannel>, max_ranks> channels;
     std::mutex pool_mu;
     std::condition_variable submit_cv;
     std::vector<StagingSlot> slots;
     explicit KvTransferImpl(TargetState& st)
-        : target(st), dp_ranks(st.parallel.dp), tp_replicated(st.parallel.tp > 1) {
-        for (int g = 0; g < dep_ranks; ++g)
+        : target(st), dp_ranks(st.parallel.dp), world(st.world_size),
+          tp_replicated(st.parallel.tp > 1) {
+        for (int g = 0; g < world; ++g) {
             channels[g] = std::make_unique<GpuXferChannel>(st.ranks[g]->dev);
+            const DeviceGuard guard(channels[g]->dev);
+            check_cuda(cudaEventRecord(channels[g]->compute_done.ev, st.ranks[g]->stream.get()),
+                       "cudaEventRecord(kv_ready_init)");
+        }
         const size_t total = static_cast<size_t>(dp_ranks) * kv_staging_slots_per_rank;
         slots.resize(total);
         for (int32_t r = 0; r < dp_ranks; ++r) {
@@ -204,7 +211,7 @@ struct KvTransferImpl {
                 sl.dp_rank = r;
                 sl.host_pages = PinnedHostBuffer(kv_staging_slot_bytes);
                 if (tp_replicated) {
-                    for (int g = 0; g < dep_ranks; ++g)
+                    for (int g = 0; g < world; ++g)
                         sl.xfer_done[g] = DeviceEvent(st.ranks[g]->dev);
                 } else {
                     sl.xfer_done[0] = DeviceEvent(st.ranks[r]->dev);
@@ -262,8 +269,10 @@ struct KvTransferImpl {
             const std::scoped_lock enq_lock(ch.enqueue_mu);
             const DeviceGuard guard(ch.dev);
             cudaStream_t xs = ch.xfer_stream.get();
-            check_cuda(cudaEventRecord(ch.compute_done.ev, rk.stream.get()), "cudaEventRecord");
-            check_cuda(cudaStreamWaitEvent(xs, ch.compute_done.ev, 0), "cudaStreamWaitEvent");
+            {
+                const std::scoped_lock ready_lock(ch.ready_mu);
+                check_cuda(cudaStreamWaitEvent(xs, ch.compute_done.ev, 0), "cudaStreamWaitEvent");
+            }
             for (int o = 0; o < SGLANG_OPS_DEEPSEEK_KV_OWNERS; ++o) {
                 req.global_ptrs[o] = rk.attn.owners[o].global.data();
                 req.key_ptrs[o] = rk.attn.owners[o].keys.data();
@@ -289,7 +298,7 @@ struct KvTransferImpl {
     }
     int32_t enqueue_import(StagingSlot& sl, KvTransferSpec spec, SglangErrorV1* err) {
         const int32_t gpu_begin = tp_replicated ? 0 : spec.rank;
-        const int32_t gpu_end = tp_replicated ? dep_ranks : (spec.rank + 1);
+        const int32_t gpu_end = tp_replicated ? world : (spec.rank + 1);
         const auto& ops = ops_deepseek_v41();
         if (ops.scatter_kv_pages_256 == nullptr) {
             clear_submitting(spec.handle, {});
@@ -503,8 +512,17 @@ struct KvTransferImpl {
             return set_err(err, kErr, e.what());
         }
     }
+    void record_compute_ready(int32_t gpu_idx) {
+        if (gpu_idx < 0 || gpu_idx >= world || !channels[gpu_idx] || !target.ranks[gpu_idx])
+            return;
+        auto& ch = *channels[gpu_idx];
+        const std::scoped_lock ready_lock(ch.ready_mu);
+        const DeviceGuard guard(ch.dev);
+        check_cuda(cudaEventRecord(ch.compute_done.ev, target.ranks[gpu_idx]->stream.get()),
+                   "cudaEventRecord(kv_ready)");
+    }
     void quiesce() {
-        for (int g = 0; g < dep_ranks; ++g)
+        for (int g = 0; g < world; ++g)
             if (channels[g])
                 channels[g]->xfer_stream.synchronize();
     }
@@ -515,7 +533,7 @@ KvTransferPool::KvTransferPool(TargetState& target)
 KvTransferPool::~KvTransferPool() {
     if (!impl_)
         return;
-    for (int g = 0; g < dep_ranks; ++g)
+    for (int g = 0; g < impl_->world; ++g)
         if (impl_->channels[g])
             impl_->sync_channel_noexcept(g);
 }
@@ -534,6 +552,9 @@ int32_t KvTransferPool::import_async(KvTransferSpec spec, SglangErrorV1* err) {
 }
 int32_t KvTransferPool::wait(KvWaitSpec spec, int32_t* ready_out, SglangErrorV1* err) {
     return impl_->wait(spec, ready_out, err);
+}
+void KvTransferPool::record_compute_ready(int32_t gpu_idx) {
+    impl_->record_compute_ready(gpu_idx);
 }
 void KvTransferPool::quiesce() {
     impl_->quiesce();

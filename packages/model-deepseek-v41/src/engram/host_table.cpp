@@ -21,7 +21,12 @@
 #include <utility>
 namespace sglang::deepseek_v41::detail {
 namespace {
-using Devices = std::array<int, dep_ranks>;
+using Devices = std::span<const int>;
+struct NumaGroup {
+    int node = -1;
+    std::vector<size_t> ranks;
+    std::vector<int> devices;
+};
 constexpr size_t huge_page = 2UL << 20U;
 constexpr size_t chunk_size = 2UL << 30U;
 constexpr size_t host_reserve = 32UL << 30U;
@@ -96,33 +101,37 @@ std::optional<NodeMemory> node_available_kib(const std::string& id) {
 struct MemoryRequirement {
     size_t bytes = 0;
     int node = -1;
+    size_t global_bytes = 0;
 };
 void check_headroom(std::string_view phase, MemoryRequirement request) {
-    const auto fits = [bytes = request.bytes](size_t available_kib) {
+    const size_t global_req = request.global_bytes != 0 ? request.global_bytes : request.bytes;
+    const auto fits = [](size_t available_kib, size_t need) {
         const size_t available = available_kib * 1024;
-        return available >= bytes && available - bytes >= host_reserve;
+        return available >= need && available - need >= host_reserve;
     };
     const auto global = host_available_kib();
-    const auto details = [&] {
+    const auto details = [&](size_t need) {
         return " phase=" + std::string(phase) + " node=" + std::to_string(request.node) +
-               " remaining_bytes=" + std::to_string(request.bytes) +
+               " remaining_bytes=" + std::to_string(need) +
                " MemAvailable=" + (global ? std::to_string(*global) + " kB" : "unknown");
     };
     if (!global)
         throw std::runtime_error("Cannot verify MemAvailable for Engram host allocation" +
-                                 details());
-    if (!fits(*global))
+                                 details(global_req));
+    if (!fits(*global, global_req))
         throw std::runtime_error("Engram host allocation requires 32 GiB spare MemAvailable" +
-                                 details());
+                                 details(global_req));
     if (request.node < 0)
         return;
     const auto id = std::to_string(request.node);
     const auto local = node_available_kib(id);
     if (!local)
-        throw std::runtime_error("Cannot verify Engram host memory on NUMA node " + id + details());
-    if (!fits(local->available))
+        throw std::runtime_error("Cannot verify Engram host memory on NUMA node " + id +
+                                 details(request.bytes));
+    if (!fits(local->available, request.bytes))
         throw std::runtime_error("Engram host allocation requires 32 GiB spare on NUMA node " + id +
-                                 details() + " MemFree=" + std::to_string(local->free) +
+                                 details(request.bytes) +
+                                 " MemFree=" + std::to_string(local->free) +
                                  " kB Inactive(file)=" + std::to_string(local->inactive) +
                                  " kB Active(file)=" + std::to_string(local->active) +
                                  " kB Dirty=" + std::to_string(local->dirty) +
@@ -220,16 +229,36 @@ struct Chunk {
     CUmemGenericAllocationHandle handle{};
     bool owned = false, mapped = false;
 };
-struct Allocation {
-    EngramHostTable table;
+struct GroupAlloc {
+    int numa_node = -1;
     void* host = nullptr;
     CUdeviceptr base = 0;
     bool reserved = false;
     std::vector<Chunk> chunks;
     void* anonymous = MAP_FAILED;
     int registered_on = -1;
+    size_t mapped_bytes = 0, huge_page_bytes = 0, vmm_alignment_bytes = 0;
+};
+struct Allocation {
+    EngramHostTable table;
+    std::vector<GroupAlloc> groups;
     Allocation* next = nullptr;
 };
+std::vector<NumaGroup> group_devices(Devices devices) {
+    std::vector<NumaGroup> groups;
+    for (size_t rank = 0; rank < devices.size(); ++rank) {
+        const int dev = devices[rank];
+        const int node = attribute(dev, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID);
+        const auto it = std::ranges::find(groups, node, &NumaGroup::node);
+        if (it == groups.end()) {
+            groups.push_back({node, {rank}, {dev}});
+        } else {
+            it->ranks.push_back(rank);
+            it->devices.push_back(dev);
+        }
+    }
+    return groups;
+}
 template <typename Status> bool succeeded(Status result, const char* operation) noexcept {
     if (result == Status{})
         return true;
@@ -245,14 +274,14 @@ template <typename Status> bool succeeded(Status result, const char* operation) 
     static_cast<void>(std::fputc('\n', stderr));
     return false;
 }
-bool release_vmm(Allocation& alloc) noexcept {
+bool release_vmm(GroupAlloc& alloc) noexcept {
     if (!alloc.reserved)
         return true;
     bool done = true;
     for (size_t i = alloc.chunks.size(); i != 0; --i) {
         auto& chunk = alloc.chunks[i - 1];
         const size_t offset = (i - 1) * chunk_size;
-        const size_t len = std::min(chunk_size, alloc.table.mapped_bytes - offset);
+        const size_t len = std::min(chunk_size, alloc.mapped_bytes - offset);
         if (chunk.mapped && succeeded(cuMemUnmap(alloc.base + offset, len), "cuMemUnmap"))
             chunk.mapped = false;
         if (chunk.owned && succeeded(cuMemRelease(chunk.handle), "cuMemRelease"))
@@ -260,12 +289,11 @@ bool release_vmm(Allocation& alloc) noexcept {
         if (chunk.mapped || chunk.owned)
             done = false;
     }
-    if (done &&
-        succeeded(cuMemAddressFree(alloc.base, alloc.table.mapped_bytes), "cuMemAddressFree"))
+    if (done && succeeded(cuMemAddressFree(alloc.base, alloc.mapped_bytes), "cuMemAddressFree"))
         alloc.reserved = false;
     return !alloc.reserved;
 }
-bool release_anonymous(Allocation& alloc) noexcept {
+bool release_anonymous(GroupAlloc& alloc) noexcept {
     if (alloc.anonymous == MAP_FAILED)
         return true;
     if (alloc.registered_on >= 0) {
@@ -282,8 +310,10 @@ bool release_anonymous(Allocation& alloc) noexcept {
             return false;
         alloc.registered_on = -1;
     }
-    if (munmap(alloc.anonymous, alloc.table.mapped_bytes + huge_page) == 0)
+    if (munmap(alloc.anonymous, alloc.mapped_bytes + huge_page) == 0) {
+        alloc.anonymous = MAP_FAILED;
         return true;
+    }
     std::perror("Engram host cleanup failed in munmap");
     return false;
 }
@@ -292,7 +322,11 @@ std::atomic<Allocation*>& retained() noexcept {
     return head;
 }
 void dispose(Allocation* alloc) noexcept {
-    if (release_vmm(*alloc) && release_anonymous(*alloc)) {
+    bool done = true;
+    for (auto& g : alloc->groups)
+        if (!release_vmm(g) || !release_anonymous(g))
+            done = false;
+    if (done) {
         delete alloc;
         return;
     }
@@ -301,28 +335,34 @@ void dispose(Allocation* alloc) noexcept {
     while (!head.compare_exchange_weak(alloc->next, alloc)) {
     }
 }
-bool allocate_vmm(Allocation& alloc, const Devices& devices, size_t bytes) {
-    const int node = attribute(devices.front(), CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID);
-    if (node < 0)
+struct AllocSpec {
+    size_t bytes = 0;
+    size_t remaining_groups = 1;
+};
+bool allocate_vmm(GroupAlloc& alloc, EngramHostTable& table, const NumaGroup& group,
+                  AllocSpec spec) {
+    if (group.node < 0)
         return false;
-    alloc.table.numa_node = node;
-    for (const int dev : devices)
+    alloc.numa_node = group.node;
+    for (const int dev : group.devices)
         if (attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) != 1 ||
             attribute(dev, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) != 1)
             return false;
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
-    prop.location.id = node;
+    prop.location.id = group.node;
     size_t gran = 0;
     if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
             CUDA_SUCCESS ||
         !std::has_single_bit(gran) || gran > chunk_size)
         return false;
     const size_t alignment = std::max(huge_page, gran);
-    const size_t extent = round_up(bytes, alignment);
-    check_headroom("vmm_reserve", {.bytes = extent, .node = node});
-    alloc.table.mapped_bytes = extent;
+    const size_t extent = round_up(spec.bytes, alignment);
+    check_headroom(
+        "vmm_reserve",
+        {.bytes = extent, .node = group.node, .global_bytes = extent * spec.remaining_groups});
+    alloc.mapped_bytes = extent;
     alloc.chunks.resize((extent + chunk_size - 1) / chunk_size);
     if (cuMemAddressReserve(&alloc.base, extent, alignment, 0, 0) != CUDA_SUCCESS)
         return false;
@@ -331,7 +371,12 @@ bool allocate_vmm(Allocation& alloc, const Devices& devices, size_t bytes) {
     for (auto& chunk : alloc.chunks) {
         const size_t len = std::min(chunk_size, extent - offset);
         if (offset != 0)
-            check_headroom("vmm_chunk", {.bytes = extent - offset, .node = node});
+            check_headroom("vmm_chunk",
+                           {
+                               .bytes = extent - offset,
+                               .node = group.node,
+                               .global_bytes = (extent * spec.remaining_groups) - offset,
+                           });
         if (cuMemCreate(&chunk.handle, len, &prop, 0) != CUDA_SUCCESS)
             return false;
         chunk.owned = true;
@@ -340,56 +385,65 @@ bool allocate_vmm(Allocation& alloc, const Devices& devices, size_t bytes) {
         chunk.mapped = true;
         offset += len;
     }
-    std::array<CUmemAccessDesc, dep_ranks + 1> access{};
+    std::vector<CUmemAccessDesc> access(group.devices.size() + 1);
     access.front().location = prop.location;
     access.front().flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    for (size_t rank = 0; rank < devices.size(); ++rank) {
-        auto& desc = access[rank + 1];
+    for (size_t i = 0; i < group.devices.size(); ++i) {
+        auto& desc = access[i + 1];
         desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        desc.location.id = devices[rank];
+        desc.location.id = group.devices[i];
         desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
     if (cuMemSetAccess(alloc.base, extent, access.data(), access.size()) != CUDA_SUCCESS)
         return false;
     alloc.host = reinterpret_cast<void*>(alloc.base);
-    alloc.table.packed_rows.fill(alloc.host);
-    alloc.table.vmm_alignment_bytes = alignment;
+    for (const size_t rank : group.ranks)
+        table.packed_rows[rank] = alloc.host, table.rank_numa_nodes[rank] = group.node;
+    alloc.vmm_alignment_bytes = alignment;
     return true;
 }
-bool bind_node(const Allocation& alloc) {
-    if (alloc.table.numa_node < 0)
+bool bind_node(const GroupAlloc& alloc) {
+    if (alloc.numa_node < 0)
         return false;
     constexpr size_t bits = std::numeric_limits<unsigned long>::digits;
-    const auto id = static_cast<size_t>(alloc.table.numa_node);
+    const auto id = static_cast<size_t>(alloc.numa_node);
     const auto maxnode = id + 2;
     std::vector<unsigned long> mask((maxnode + bits - 1) / bits);
     mask[id / bits] = 1UL << (id % bits);
-    return std::invoke(::syscall, SYS_mbind, alloc.host, alloc.table.mapped_bytes, MPOL_BIND,
-                       mask.data(), maxnode, 0UL) == 0;
+    return std::invoke(::syscall, SYS_mbind, alloc.host, alloc.mapped_bytes, MPOL_BIND, mask.data(),
+                       maxnode, 0UL) == 0;
 }
-void prefault(void* address, size_t bytes, int node) {
+void prefault(void* address, AllocSpec spec, int node) {
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0)
         throw std::runtime_error("Cannot determine Engram host page size");
     const auto stride = static_cast<size_t>(page);
     auto* base = static_cast<char*>(address);
-    for (size_t offset = 0; offset < bytes; offset += chunk_size) {
-        const size_t len = std::min(chunk_size, bytes - offset);
-        check_headroom("prefault", {.bytes = bytes - offset, .node = node});
+    for (size_t offset = 0; offset < spec.bytes; offset += chunk_size) {
+        const size_t len = std::min(chunk_size, spec.bytes - offset);
+        check_headroom("prefault",
+                       {
+                           .bytes = spec.bytes - offset,
+                           .node = node,
+                           .global_bytes = (spec.bytes * spec.remaining_groups) - offset,
+                       });
         parallel_ranges(len / stride, [=](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i)
                 base[offset + (i * stride)] = 0;
         });
     }
 }
-void allocate_anonymous(Allocation& alloc, const Devices& devices, size_t bytes) {
-    for (const int dev : devices)
+void allocate_anonymous(GroupAlloc& alloc, EngramHostTable& table, const NumaGroup& group,
+                        AllocSpec spec) {
+    for (const int dev : group.devices)
         if (attribute(dev, CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED) != 1 ||
             attribute(dev, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY) != 1)
             throw std::runtime_error("Engram host registration unavailable on a rank device");
-    const size_t extent = round_up(bytes, huge_page);
-    check_headroom("mmap", {.bytes = extent});
-    alloc.table.mapped_bytes = extent;
+    const size_t extent = round_up(spec.bytes, huge_page);
+    alloc.numa_node = group.node;
+    check_headroom("mmap",
+                   {.bytes = extent, .node = -1, .global_bytes = extent * spec.remaining_groups});
+    alloc.mapped_bytes = extent;
     alloc.anonymous = mmap(nullptr, extent + huge_page, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (alloc.anonymous == MAP_FAILED)
@@ -397,19 +451,23 @@ void allocate_anonymous(Allocation& alloc, const Devices& devices, size_t bytes)
     const auto address = round_up(reinterpret_cast<uintptr_t>(alloc.anonymous), huge_page);
     alloc.host = reinterpret_cast<void*>(address);
     if (!bind_node(alloc))
-        alloc.table.numa_node = -1;
+        alloc.numa_node = -1;
     static_cast<void>(madvise(alloc.host, extent, MADV_HUGEPAGE));
-    prefault(alloc.host, extent, alloc.table.numa_node);
-    check_headroom("register", {.bytes = 0, .node = alloc.table.numa_node});
-    check_cuda(
-        cudaHostRegister(alloc.host, extent, cudaHostRegisterMapped | cudaHostRegisterPortable),
-        "Register Engram host table");
-    alloc.registered_on = devices.front();
-    for (size_t rank = 0; rank < devices.size(); ++rank) {
-        const DeviceGuard guard(devices[rank]);
+    prefault(alloc.host, {extent, spec.remaining_groups}, alloc.numa_node);
+    check_headroom("register", {.bytes = 0, .node = alloc.numa_node});
+    {
+        const DeviceGuard reg_guard(group.devices.front());
+        check_cuda(
+            cudaHostRegister(alloc.host, extent, cudaHostRegisterMapped | cudaHostRegisterPortable),
+            "Register Engram host table");
+        alloc.registered_on = group.devices.front();
+    }
+    for (size_t i = 0; i < group.devices.size(); ++i) {
+        const DeviceGuard guard(group.devices[i]);
         void* alias = nullptr;
         check_cuda(cudaHostGetDevicePointer(&alias, alloc.host, 0), "Map Engram host table");
-        alloc.table.packed_rows[rank] = alias;
+        table.packed_rows[group.ranks[i]] = alias;
+        table.rank_numa_nodes[group.ranks[i]] = alloc.numa_node;
     }
 }
 }
@@ -427,28 +485,49 @@ bool retry_engram_host_releases() noexcept {
     draining.clear();
     return done;
 }
-std::shared_ptr<const EngramHostTable> load_engram_host_table(const Devices& devices,
+std::shared_ptr<const EngramHostTable> load_engram_host_table(Devices devices,
                                                               EngramHostSource source) {
     const size_t rows = source.rows;
-    if (rows == 0 || source.values.size() != rows * engram_row_width ||
+    if (devices.empty() || devices.size() > max_ranks || rows == 0 ||
+        source.values.size() != rows * engram_row_width ||
         source.scales.size() != rows * engram_scale_width)
         throw std::invalid_argument("Invalid Engram host table dimensions");
     const DeviceGuard guard(devices.front());
     if (!retry_engram_host_releases())
         throw std::runtime_error("Previous Engram host cleanup still pending");
+    const auto groups = group_devices(devices);
     const size_t bytes = rows * sizeof(EngramPackedRow);
     std::shared_ptr<Allocation> alloc(new Allocation(), dispose);
-    if (!allocate_vmm(*alloc, devices, bytes)) {
-        if (!release_vmm(*alloc))
-            throw std::runtime_error("Cannot unwind Engram host VMM allocation");
-        allocate_anonymous(*alloc, devices, bytes);
-    }
-    check_headroom("before_pack", {.bytes = 0, .node = alloc->table.numa_node});
-    pack(alloc->host, source);
-    check_headroom("after_pack", {.bytes = 0, .node = alloc->table.numa_node});
     auto& table = alloc->table;
+    table.rank_numa_nodes.fill(-1);
+    table.numa_nodes.fill(-1);
+    alloc->groups.resize(groups.size());
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        auto& ga = alloc->groups[gi];
+        const AllocSpec spec{bytes, groups.size() - gi};
+        if (!allocate_vmm(ga, table, groups[gi], spec)) {
+            if (!release_vmm(ga))
+                throw std::runtime_error("Cannot unwind Engram host VMM allocation");
+            allocate_anonymous(ga, table, groups[gi], spec);
+        }
+        check_headroom("before_pack", {.bytes = 0, .node = ga.numa_node});
+        pack(ga.host, source);
+        check_headroom("after_pack", {.bytes = 0, .node = ga.numa_node});
+        ga.huge_page_bytes = host_huge_bytes(ga.host, ga.mapped_bytes);
+    }
     table.total_rows = source.rows;
-    table.huge_page_bytes = host_huge_bytes(alloc->host, table.mapped_bytes);
+    table.numa_copies = static_cast<int>(alloc->groups.size());
+    table.numa_node = alloc->groups.front().numa_node;
+    table.vmm_alignment_bytes = alloc->groups.front().vmm_alignment_bytes;
+    for (size_t gi = 0; gi < alloc->groups.size(); ++gi) {
+        const auto& ga = alloc->groups[gi];
+        table.numa_nodes[gi] = ga.numa_node;
+        if (table.numa_node != ga.numa_node)
+            table.numa_node = -1;
+        table.mapped_bytes += ga.mapped_bytes;
+        table.huge_page_bytes += ga.huge_page_bytes;
+        table.vmm_alignment_bytes = std::min(table.vmm_alignment_bytes, ga.vmm_alignment_bytes);
+    }
     return {std::move(alloc), &table};
 }
 }

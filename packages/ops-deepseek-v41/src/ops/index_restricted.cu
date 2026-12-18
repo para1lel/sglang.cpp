@@ -235,7 +235,7 @@ __device__ void load_restricted_row(RestrictedSmem& smem, const uint32_t* querie
     const int32_t vis = max(0, span.global_visible);
     int32_t count = min(candidates, (vis + candidate_block_width - 1) / candidate_block_width);
     for (int32_t i = tid; i < count; i += res_threads) {
-        if (roster[i] < 0 || roster[i] * candidate_block_width >= vis)
+        if (roster[i] < 0 || static_cast<int64_t>(roster[i]) * candidate_block_width >= vis)
             count = i;
     }
     count = cub::BlockReduce<int32_t, res_threads>(smem.reduce).Reduce(count, cuda::minimum<>());

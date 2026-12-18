@@ -22,7 +22,7 @@ namespace {
 namespace model = sglang::deepseek_v41;
 namespace detail = model::detail;
 using model::check_cuda;
-constexpr std::array<int, model::dep_ranks> devices{2, 0, 3, 1};
+constexpr std::array<int, 4> devices{2, 0, 3, 1};
 constexpr int caller = 0;
 constexpr size_t huge_page = 2UL << 20U;
 constexpr unsigned rows = 8193;
@@ -263,12 +263,13 @@ std::filebuf* open_file(std::filebuf* file, const char* name, std::ios::openmode
 }
 CUresult get_attribute(int* value, CUdevice_attribute attr, CUdevice device) {
     auto& s = observed();
-    if (device == devices.front() && attr == CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID) {
+    if (attr == CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID && std::ranges::contains(devices, device)) {
         if (s.requested_node >= 0)
             *value = s.requested_node;
         else if (const auto result = real_attribute(value, attr, device); result != CUDA_SUCCESS)
             return result;
-        s.allocation_node = *value;
+        if (device == devices.front())
+            s.allocation_node = *value;
         return CUDA_SUCCESS;
     }
     if (s.requested_node >= 0 && device == devices.front() &&

@@ -731,7 +731,7 @@ cudaError_t mhc_post(const void* in, const void* res, const float* c, void* out,
 namespace {
 __global__ void gather_vocab_shards_k(VocabShards shards, uint4* out, i32t u4_shard) {
     const i32t row = as<i32t>(blockIdx.y);
-    const i32t total = u4_shard * dep_ranks;
+    const i32t total = u4_shard * shards.num_shards;
     const i32t idx = as<i32t>((blockIdx.x * kT) + threadIdx.x);
     if (idx >= total)
         return;
@@ -745,13 +745,14 @@ cudaError_t gather_vocab_shards(VocabShards shards, void* out, i32t rows, i32t s
                                 cudaStream_t s) {
     if (rows == 0)
         return cudaSuccess;
-    if (rows < 0 || shard_bytes <= 0 || shard_bytes % 16 != 0 || out == nullptr)
+    if (rows < 0 || shard_bytes <= 0 || shard_bytes % 16 != 0 || out == nullptr ||
+        shards.num_shards <= 0 || shards.num_shards > dep_ranks)
         return cudaErrorInvalidValue;
-    for (const void* p : shards.ptr)
-        if (p == nullptr)
+    for (i32t i = 0; i < shards.num_shards; ++i)
+        if (shards.ptr[i] == nullptr)
             return cudaErrorInvalidValue;
     const i32t u4_shard = shard_bytes / 16;
-    const i32t total = u4_shard * dep_ranks;
+    const i32t total = u4_shard * shards.num_shards;
     gather_vocab_shards_k<<<dim3((total + kT - 1) / kT, rows), kT, 0, s>>>(shards, as<uint4*>(out),
                                                                            u4_shard);
     return cudaGetLastError();
